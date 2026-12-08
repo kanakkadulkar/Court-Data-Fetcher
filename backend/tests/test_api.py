@@ -23,6 +23,7 @@ def test_index_serves_dashboard_with_security_headers(client):
 def test_static_assets_served(client):
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/styles.css").status_code == 200
+    assert client.get("/static/theme.js").status_code == 200
 
 
 def test_health(client):

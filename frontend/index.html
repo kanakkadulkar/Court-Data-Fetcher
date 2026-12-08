@@ -3,102 +3,309 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Look up Delhi High Court case status, parties, hearing dates and orders.">
+    <meta name="color-scheme" content="light dark">
     <title>Court Data Fetcher - Delhi High Court</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏛️</text></svg>">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234f46e5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='3' x2='21' y1='22' y2='22'/%3E%3Cline x1='6' x2='6' y1='18' y2='11'/%3E%3Cline x1='10' x2='10' y1='18' y2='11'/%3E%3Cline x1='14' x2='14' y1='18' y2='11'/%3E%3Cline x1='18' x2='18' y1='18' y2='11'/%3E%3Cpolygon points='12 2 20 7 4 7'/%3E%3C/svg%3E">
+    <!-- Applies the saved/system theme before first paint to avoid a flash. -->
+    <script src="{{ url_for('static', filename='theme.js') }}"></script>
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </head>
-</head>
 <body>
-    <div class="container">
-        <div class="header">
-            <h1>🏛️ Court Data Fetcher</h1>
-            <p>Delhi High Court Case Information System</p>
-            <div class="subtitle">Real-time case status • Document downloads • Query history</div>
+    <!-- Icon sprite (Lucide icons, ISC License) -->
+    <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+            <symbol id="i-landmark" viewBox="0 0 24 24"><line x1="3" x2="21" y1="22" y2="22"/><line x1="6" x2="6" y1="18" y2="11"/><line x1="10" x2="10" y1="18" y2="11"/><line x1="14" x2="14" y1="18" y2="11"/><line x1="18" x2="18" y1="18" y2="11"/><polygon points="12 2 20 7 4 7"/></symbol>
+            <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+            <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+            <symbol id="i-menu" viewBox="0 0 24 24"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></symbol>
+            <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+            <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+            <symbol id="i-file-text" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
+            <symbol id="i-calendar" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></symbol>
+            <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.870"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+            <symbol id="i-scale" viewBox="0 0 24 24"><path d="m16 16 3-8 3 8c-.87.65-1.920 1-3 1s-2.130-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.920 1-3 1s-2.130-.35-3-1Z"/><path d="M7 21h10"/><path d="M12 3v18"/><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/></symbol>
+            <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+            <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+            <symbol id="i-x-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></symbol>
+            <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+            <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+            <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+            <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
+            <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+            <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+            <symbol id="i-hash" viewBox="0 0 24 24"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></symbol>
+            <symbol id="i-trending" viewBox="0 0 24 24"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></symbol>
+            <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.520 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+            <symbol id="i-gavel" viewBox="0 0 24 24"><path d="m14.5 12.5-8 8a2.119 2.119 0 1 1-3-3l8-8"/><path d="m16 16 6-6"/><path d="m8 8 6-6"/><path d="m9 7 8 8"/><path d="m21 11-8-8"/></symbol>
+            <symbol id="i-map-pin" viewBox="0 0 24 24"><path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/></symbol>
+            <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+            <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+        </defs>
+    </svg>
+
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <!-- ============================ Navigation ============================ -->
+    <header class="navbar" id="navbar">
+        <div class="container navbar__inner">
+            <a class="brand" href="#top" aria-label="Court Data Fetcher home">
+                <span class="brand__mark"><svg class="icon"><use href="#i-landmark"/></svg></span>
+                <span class="brand__text">Court Data <span class="brand__accent">Fetcher</span></span>
+            </a>
+
+            <nav class="nav" aria-label="Primary">
+                <a class="nav__link" href="#search">Search</a>
+                <a class="nav__link" href="#dashboard">Dashboard</a>
+                <a class="nav__link" href="#history">History</a>
+                <button class="nav__link nav__link--button" type="button" data-open-about>About data</button>
+            </nav>
+
+            <div class="navbar__actions">
+                <span class="badge badge--demo hidden" id="modeBadgeNav"></span>
+                <button class="icon-btn" type="button" id="themeToggle" aria-label="Switch to dark theme">
+                    <svg class="icon icon--sun"><use href="#i-sun"/></svg>
+                    <svg class="icon icon--moon"><use href="#i-moon"/></svg>
+                </button>
+                <a class="btn btn--primary btn--sm navbar__cta" href="#search" data-focus-search>
+                    <svg class="icon"><use href="#i-search"/></svg>
+                    New search
+                </a>
+                <button class="icon-btn menu-toggle" type="button" id="menuToggle"
+                        aria-label="Open menu" aria-expanded="false" aria-controls="mobileDrawer">
+                    <svg class="icon icon--open"><use href="#i-menu"/></svg>
+                    <svg class="icon icon--close"><use href="#i-x"/></svg>
+                </button>
+            </div>
         </div>
 
-        <div class="stats-bar" id="statsBar">
-            <div class="stat-card">
-                <span class="stat-number" id="totalQueries">0</span>
-                <div class="stat-label">Total Queries</div>
-            </div>
-            <div class="stat-card">
-                <span class="stat-number" id="successRate">0%</span>
-                <div class="stat-label">Success Rate</div>
-            </div>
-            <div class="stat-card">
-                <span class="stat-number" id="uniqueCases">0</span>
-                <div class="stat-label">Unique Cases</div>
-            </div>
-            <div class="stat-card">
-                <span class="stat-number" id="todayQueries">0</span>
-                <div class="stat-label">Today's Queries</div>
-            </div>
+        <!-- Mobile drawer -->
+        <div class="drawer" id="mobileDrawer" hidden>
+            <nav class="drawer__nav container" aria-label="Mobile">
+                <a class="drawer__link" href="#search" data-focus-search>
+                    <svg class="icon"><use href="#i-search"/></svg> <span>Search a case</span>
+                    <svg class="icon drawer__chev"><use href="#i-chevron-right"/></svg>
+                </a>
+                <a class="drawer__link" href="#dashboard">
+                    <svg class="icon"><use href="#i-activity"/></svg> <span>Dashboard</span>
+                    <svg class="icon drawer__chev"><use href="#i-chevron-right"/></svg>
+                </a>
+                <a class="drawer__link" href="#history">
+                    <svg class="icon"><use href="#i-clock"/></svg> <span>Recent queries</span>
+                    <svg class="icon drawer__chev"><use href="#i-chevron-right"/></svg>
+                </a>
+                <button class="drawer__link" type="button" data-open-about>
+                    <svg class="icon"><use href="#i-info"/></svg> <span>About data sources</span>
+                    <svg class="icon drawer__chev"><use href="#i-chevron-right"/></svg>
+                </button>
+            </nav>
         </div>
-        
-        <div class="main-content">
-            <div class="search-panel">
-                <h2>🔍 Search Case Details</h2>
-                
-                <form id="caseForm">
-                    <div class="form-group">
-                        <label for="caseType">Case Type</label>
-                        <div class="input-icon" data-icon="⚖️">
-                            <select id="caseType" name="case_type" required>
-                                <option value="">Select Case Type</option>
-                            </select>
+    </header>
+    <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+
+    <main id="main">
+        <!-- ============================ Hero ============================ -->
+        <section class="hero" id="top">
+            <div class="hero__bg" aria-hidden="true"></div>
+            <div class="container hero__inner">
+                <span class="eyebrow">
+                    <svg class="icon"><use href="#i-landmark"/></svg>
+                    Delhi High Court case lookup
+                </span>
+                <h1 class="hero__title">Case status, parties and orders, <span class="text-gradient">in&nbsp;seconds.</span></h1>
+                <p class="hero__lead">
+                    Search by case type, number and filing year to see parties, hearing dates,
+                    the bench and downloadable orders. Every search is logged so you can revisit it.
+                </p>
+                <div class="hero__ctas">
+                    <a class="btn btn--primary btn--lg" href="#search" data-focus-search>
+                        Search a case
+                        <svg class="icon"><use href="#i-arrow-right"/></svg>
+                    </a>
+                    <a class="btn btn--secondary btn--lg" href="#history">
+                        <svg class="icon"><use href="#i-clock"/></svg>
+                        Recent queries
+                    </a>
+                </div>
+                <ul class="hero__points">
+                    <li><svg class="icon"><use href="#i-users"/></svg> Parties &amp; bench</li>
+                    <li><svg class="icon"><use href="#i-calendar"/></svg> Hearing dates</li>
+                    <li><svg class="icon"><use href="#i-file-text"/></svg> Orders &amp; judgments</li>
+                    <li><svg class="icon"><use href="#i-shield"/></svg> Validated input</li>
+                </ul>
+                <div class="notice hidden" id="modeNotice" role="note">
+                    <svg class="icon"><use href="#i-info"/></svg>
+                    <span>You're viewing <strong>generated demo data</strong>. Nothing is fetched from the court website.</span>
+                    <button class="link-btn" type="button" data-open-about>Learn more</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================ Stats ============================ -->
+        <section class="section section--tight" id="dashboard" aria-labelledby="dashboardTitle">
+            <div class="container">
+                <h2 class="sr-only" id="dashboardTitle">Dashboard</h2>
+                <div class="stats" id="stats" aria-busy="true">
+                    <article class="card stat">
+                        <div class="stat__head">
+                            <span class="stat__label">Total queries</span>
+                            <span class="stat__icon"><svg class="icon"><use href="#i-activity"/></svg></span>
+                        </div>
+                        <div class="stat__value" id="totalQueries" data-stat="total_queries"><span class="skeleton skeleton--num"></span></div>
+                        <div class="spark" id="sparkline" aria-hidden="true"></div>
+                        <div class="stat__foot">Last 7 days</div>
+                    </article>
+                    <article class="card stat">
+                        <div class="stat__head">
+                            <span class="stat__label">Success rate</span>
+                            <span class="stat__icon stat__icon--success"><svg class="icon"><use href="#i-trending"/></svg></span>
+                        </div>
+                        <div class="stat__value" id="successRate" data-stat="success_rate" data-suffix="%"><span class="skeleton skeleton--num"></span></div>
+                        <div class="progress" aria-hidden="true"><span class="progress__bar" id="successBar"></span></div>
+                        <div class="stat__foot" id="successCaption">&nbsp;</div>
+                    </article>
+                    <article class="card stat">
+                        <div class="stat__head">
+                            <span class="stat__label">Unique cases</span>
+                            <span class="stat__icon stat__icon--violet"><svg class="icon"><use href="#i-hash"/></svg></span>
+                        </div>
+                        <div class="stat__value" id="uniqueCases" data-stat="unique_cases"><span class="skeleton skeleton--num"></span></div>
+                        <div class="stat__foot">Distinct type / number / year</div>
+                    </article>
+                    <article class="card stat">
+                        <div class="stat__head">
+                            <span class="stat__label">Today</span>
+                            <span class="stat__icon stat__icon--amber"><svg class="icon"><use href="#i-calendar"/></svg></span>
+                        </div>
+                        <div class="stat__value" id="todayQueries" data-stat="today_queries"><span class="skeleton skeleton--num"></span></div>
+                        <div class="stat__foot">Queries since 00:00 UTC</div>
+                    </article>
+                </div>
+            </div>
+        </section>
+
+        <!-- ============================ Search + Results ============================ -->
+        <section class="section" id="search" aria-labelledby="searchTitle">
+            <div class="container workspace">
+                <div class="card search-card">
+                    <div class="card__header">
+                        <span class="card__icon"><svg class="icon"><use href="#i-search"/></svg></span>
+                        <div>
+                            <h2 class="card__title" id="searchTitle">Search case details</h2>
+                            <p class="card__subtitle">All fields are required.</p>
                         </div>
                     </div>
-                    
-                    <div class="form-group">
-                        <label for="caseNumber">Case Number</label>
-                        <div class="input-icon" data-icon="📋">
-                            <input type="text" id="caseNumber" name="case_number" 
-                                   placeholder="e.g., 123" required pattern="[0-9]+" 
-                                   title="Please enter only numbers">
+
+                    <form id="caseForm" class="form" novalidate>
+                        <div class="field">
+                            <label class="field__label" for="caseType">Case type</label>
+                            <div class="control control--select">
+                                <svg class="icon control__icon"><use href="#i-scale"/></svg>
+                                <select id="caseType" name="case_type" required aria-describedby="caseTypeError">
+                                    <option value="">Loading case types…</option>
+                                </select>
+                            </div>
+                            <p class="field__error" id="caseTypeError"></p>
                         </div>
-                    </div>
-                    
-                    <div class="form-group">
-                        <label for="filingYear">Filing Year</label>
-                        <div class="input-icon" data-icon="📅">
-                            <input type="number" id="filingYear" name="filing_year" 
-                                   min="2000" placeholder="e.g., 2024" required>
+
+                        <div class="field-row">
+                            <div class="field">
+                                <label class="field__label" for="caseNumber">Case number</label>
+                                <div class="control">
+                                    <svg class="icon control__icon"><use href="#i-hash"/></svg>
+                                    <input type="text" id="caseNumber" name="case_number" inputmode="numeric"
+                                           autocomplete="off" placeholder="e.g. 1234" maxlength="10"
+                                           required aria-describedby="caseNumberError">
+                                </div>
+                                <p class="field__error" id="caseNumberError"></p>
+                            </div>
+
+                            <div class="field">
+                                <label class="field__label" for="filingYear">Filing year</label>
+                                <div class="control">
+                                    <svg class="icon control__icon"><use href="#i-calendar"/></svg>
+                                    <input type="number" id="filingYear" name="filing_year" min="2000"
+                                           placeholder="e.g. 2024" required aria-describedby="filingYearError">
+                                </div>
+                                <p class="field__error" id="filingYearError"></p>
+                            </div>
                         </div>
-                    </div>
-                    
-                    <button type="submit" class="btn" id="searchBtn">
-                        🔍 Search Case
+
+                        <button type="submit" class="btn btn--primary btn--block btn--lg" id="searchBtn">
+                            <span class="spinner" aria-hidden="true"></span>
+                            <svg class="icon btn__icon"><use href="#i-search"/></svg>
+                            <span class="btn__label">Search case</span>
+                        </button>
+                    </form>
+
+                    <button class="info-row" type="button" data-open-about>
+                        <svg class="icon"><use href="#i-info"/></svg>
+                        <span>How is this data fetched?</span>
+                        <svg class="icon info-row__chev"><use href="#i-chevron-right"/></svg>
                     </button>
-                    
-                    <div class="loading" id="loading" role="status" aria-live="polite">
-                        <div class="spinner"></div>
-                        Fetching case details from Delhi High Court...
-                    </div>
-                </form>
+                </div>
 
-                <div class="captcha-info">
-                    <strong>⚠️ Data source:</strong> By default this app serves generated
-                    <em>demo data</em>. Live scraping of the court portal is experimental
-                    (headless Chrome + OCR CAPTCHA solving) and must be enabled explicitly.
+                <div class="card results" id="resultsPanel" aria-live="polite" aria-busy="false" tabindex="-1">
+                    <div class="state">
+                        <div class="state__art" aria-hidden="true">
+                            <svg class="icon"><use href="#i-file-text"/></svg>
+                        </div>
+                        <h3 class="state__title">No case selected yet</h3>
+                        <p class="state__text">Enter a case type, number and filing year to see parties, hearing dates, the bench and downloadable orders.</p>
+                    </div>
                 </div>
             </div>
-            
-            <div class="results-panel" id="resultsPanel" aria-live="polite">
-                <div class="welcome-message">
-                    <div class="icon">📊</div>
-                    <h3>Welcome to Court Data Fetcher</h3>
-                    <p>Enter case details in the search panel to fetch comprehensive information from Delhi High Court records including case status, party details, hearing dates, and downloadable court documents.</p>
+        </section>
+
+        <!-- ============================ History ============================ -->
+        <section class="section" id="history" aria-labelledby="historyTitle">
+            <div class="container">
+                <div class="section__head">
+                    <div>
+                        <h2 class="section__title" id="historyTitle">Recent queries</h2>
+                        <p class="section__subtitle">Select a query to run it again.</p>
+                    </div>
+                    <button class="btn btn--secondary btn--sm" type="button" id="refreshHistory">
+                        <svg class="icon"><use href="#i-refresh"/></svg>
+                        Refresh
+                    </button>
                 </div>
+                <div class="card history" id="queryHistory" aria-live="polite" aria-busy="true"></div>
             </div>
-        </div>
-        
-        <div class="history-section">
-            <h2>📈 Recent Query History</h2>
-            <div id="queryHistory">
-                <div class="no-data">No queries yet. Search for a case to see history.</div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        <div class="container footer__inner">
+            <div class="brand brand--sm">
+                <span class="brand__mark"><svg class="icon"><use href="#i-landmark"/></svg></span>
+                <span class="brand__text">Court Data Fetcher</span>
             </div>
+            <p class="footer__text">An independent tool, not affiliated with the Delhi High Court. Verify details on the official portal before relying on them.</p>
+            <a class="footer__link" href="/health">Service status</a>
         </div>
-    </div>
+    </footer>
+
+    <!-- ============================ About modal ============================ -->
+    <dialog class="modal" id="aboutModal" aria-labelledby="aboutTitle">
+        <div class="modal__header">
+            <span class="card__icon"><svg class="icon"><use href="#i-info"/></svg></span>
+            <h2 class="modal__title" id="aboutTitle">About the data</h2>
+            <button class="icon-btn" type="button" data-close-modal aria-label="Close">
+                <svg class="icon"><use href="#i-x"/></svg>
+            </button>
+        </div>
+        <div class="modal__body">
+            <p><strong>Demo mode (default).</strong> The app generates realistic, consistent sample data for each case, so it works offline and never contacts the court website. Results are labelled <span class="badge badge--demo">Demo data</span></p>
+            <p><strong>Live mode (experimental).</strong> A headless browser opens the court's case-status page, solves the CAPTCHA with OCR and reads the results. If anything fails it reports an error instead of guessing.</p>
+            <p class="muted">Every search, successful or not, is logged locally to power the dashboard and history.</p>
+        </div>
+        <div class="modal__footer">
+            <button class="btn btn--primary" type="button" data-close-modal>Got it</button>
+        </div>
+    </dialog>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
 </body>
 </html>
