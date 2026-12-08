@@ -1,0 +1,30 @@
+[project]
+name = "court-data-fetcher"
+version = "1.1.0"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+src = ["backend"]
+extend-exclude = ["backend/venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+ignore = ["S101", "S311"]  # asserts in tests; `random` is fine for mock data
+
+[tool.ruff.lint.per-file-ignores]
+"backend/tests/*" = ["S"]
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = "backend"
+files = ["backend"]
+exclude = ["backend/venv/", "backend/tests/"]
+ignore_missing_imports = true
+check_untyped_defs = true

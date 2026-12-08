@@ -1,331 +1,198 @@
 """
-Court Data Fetcher & Mini-Dashboard - Main Flask Application
+Court Data Fetcher & Mini-Dashboard - Flask application.
 Target: Delhi High Court (https://delhihighcourt.nic.in/)
+
+Run locally:   python app.py
+Production:    gunicorn --chdir backend wsgi:app
 """
 
-import os
-import sqlite3
-import json
-from datetime import datetime
-from flask import Flask, render_template, request, jsonify, send_file
-from flask_cors import CORS
-import logging
-from scraper import CourtDataFetcher
+from __future__ import annotations
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+import io
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+from flask import Flask, Response, jsonify, render_template, request, send_file
+from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
+
+from config import PROJECT_ROOT, Config
+from database import QueryLogRepository
+from scraper import CaseSource, build_case_source
+from validation import (
+    DOCUMENT_FILENAME_RE,
+    ValidationError,
+    case_type_options,
+    parse_positive_int,
+    validate_case_query,
+)
+
+__version__ = "1.1.0"
+
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__, template_folder='../frontend', static_folder='../frontend/static')
-CORS(app)
-app.secret_key = os.environ.get('SECRET_KEY', 'dev-key-change-in-production')
+MAX_PER_PAGE = 100
+MAX_REQUEST_BYTES = 16 * 1024
 
-# Database configuration
-DATABASE = os.path.join('database', 'court_data.db')
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
 
-def init_database():
-    """Initialize SQLite database"""
-    # Ensure database directory exists
-    os.makedirs('database', exist_ok=True)
-    
-    conn = sqlite3.connect(DATABASE)
-    cursor = conn.cursor()
-    
-    # Create query logs table
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS query_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            case_type TEXT NOT NULL,
-            case_number TEXT NOT NULL,
-            filing_year TEXT NOT NULL,
-            query_timestamp TEXT NOT NULL,
-            response_data TEXT,
-            success BOOLEAN DEFAULT TRUE,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    
-    # Create case cache table
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS case_cache (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            case_key TEXT UNIQUE NOT NULL,
-            case_data TEXT NOT NULL,
-            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    
-    # Create statistics table
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS query_stats (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            date TEXT NOT NULL,
-            total_queries INTEGER DEFAULT 0,
-            successful_queries INTEGER DEFAULT 0,
-            failed_queries INTEGER DEFAULT 0,
-            unique_cases INTEGER DEFAULT 0
-        )
-    ''')
-    
-    conn.commit()
-    conn.close()
-    logger.info("Database initialized successfully")
 
-def log_query(case_type, case_number, filing_year, response_data, success=True):
-    """Log query and response to database"""
-    try:
-        conn = sqlite3.connect(DATABASE)
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            INSERT INTO query_logs (case_type, case_number, filing_year, 
-                                  query_timestamp, response_data, success)
-            VALUES (?, ?, ?, ?, ?, ?)
-        ''', (
-            case_type, case_number, filing_year,
-            datetime.now().isoformat(),
-            json.dumps(response_data),
-            success
-        ))
-        
-        conn.commit()
-        conn.close()
-        
-    except Exception as e:
-        logger.error(f"Error logging query: {str(e)}")
+def _error(message: str, status: int, details: list[str] | None = None) -> tuple[Response, int]:
+    body: dict[str, Any] = {"success": False, "error": message}
+    if details:
+        body["details"] = details
+    return jsonify(body), status
 
-# Initialize database and fetcher
-init_database()
-fetcher = CourtDataFetcher()
 
-@app.route('/')
-def index():
-    """Main dashboard page"""
-    return render_template('index.html')
+def create_app(config: Config | None = None, case_source: CaseSource | None = None) -> Flask:
+    config = config or Config()
+    logging.basicConfig(
+        level=config.log_level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
-@app.route('/api/case-types')
-def get_case_types():
-    """API endpoint to get available case types"""
-    try:
-        case_types = fetcher.get_case_types()
-        return jsonify({
-            'success': True,
-            'data': case_types
-        })
-    except Exception as e:
-        logger.error(f"Error fetching case types: {str(e)}")
-        return jsonify({
-            'success': False,
-            'error': 'Failed to fetch case types'
-        }), 500
+    app = Flask(
+        __name__,
+        template_folder=str(PROJECT_ROOT / "frontend"),
+        static_folder=str(PROJECT_ROOT / "frontend" / "static"),
+    )
+    app.config.update(
+        TESTING=config.testing,
+        MAX_CONTENT_LENGTH=MAX_REQUEST_BYTES,
+        JSON_SORT_KEYS=False,
+    )
+    if config.cors_origins:
+        CORS(app, resources={r"/api/*": {"origins": config.cors_origins}})
 
-@app.route('/api/fetch-case', methods=['POST'])
-def fetch_case():
-    """API endpoint to fetch case data"""
-    try:
-        data = request.get_json()
-        
-        case_type = data.get('case_type', '').strip()
-        case_number = data.get('case_number', '').strip()
-        filing_year = data.get('filing_year', '').strip()
-        
-        # Validate inputs
-        if not all([case_type, case_number, filing_year]):
-            return jsonify({
-                'success': False,
-                'error': 'All fields are required'
-            }), 400
-        
-        # Validate year
+    repo = QueryLogRepository(config.database_path)
+    repo.init_schema()
+    source = case_source or build_case_source(
+        config.scraper_mode,
+        mock_delay_seconds=config.mock_delay_seconds,
+        timeout_seconds=config.scraper_timeout_seconds,
+    )
+    app.extensions["court_repo"] = repo
+    app.extensions["court_source"] = source
+    logger.info("Using case source: %s", source.name)
+
+    @app.after_request
+    def security_headers(response: Response) -> Response:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        return response
+
+    @app.get("/")
+    def index() -> str:
+        return render_template("index.html")
+
+    @app.get("/api/case-types")
+    def get_case_types() -> Response:
+        return jsonify({"success": True, "data": case_type_options()})
+
+    @app.post("/api/fetch-case")
+    def fetch_case() -> Any:
+        payload = request.get_json(silent=True)
         try:
-            year = int(filing_year)
-            current_year = datetime.now().year
-            if year < 2000 or year > current_year:
-                raise ValueError("Invalid year")
-        except ValueError:
-            return jsonify({
-                'success': False,
-                'error': f'Filing year must be between 2000 and {datetime.now().year}'
-            }), 400
-        
-        # Validate case number (basic validation)
-        if not case_number.isdigit() or len(case_number) > 10:
-            return jsonify({
-                'success': False,
-                'error': 'Case number must be a valid number'
-            }), 400
-        
-        # Fetch case data
-        result = fetcher.fetch_case_data(case_type, case_number, filing_year)
-        
-        # Log the query
-        log_query(case_type, case_number, filing_year, result, result.get('success', False))
-        
-        if result['success']:
-            return jsonify(result)
-        else:
-            return jsonify(result), 500
-            
-    except Exception as e:
-        logger.error(f"Error in fetch_case endpoint: {str(e)}")
-        return jsonify({
-            'success': False,
-            'error': 'Internal server error'
-        }), 500
+            query = validate_case_query(payload)
+        except ValidationError as exc:
+            return _error(exc.errors[0], 400, exc.errors)
 
-@app.route('/api/query-history')
-def query_history():
-    """Get query history"""
-    try:
-        page = int(request.args.get('page', 1))
-        per_page = int(request.args.get('per_page', 20))
-        offset = (page - 1) * per_page
-        
-        conn = sqlite3.connect(DATABASE)
-        cursor = conn.cursor()
-        
-        # Get total count
-        cursor.execute('SELECT COUNT(*) FROM query_logs')
-        total_count = cursor.fetchone()[0]
-        
-        # Get paginated results
-        cursor.execute('''
-            SELECT case_type, case_number, filing_year, query_timestamp, success
-            FROM query_logs 
-            ORDER BY created_at DESC 
-            LIMIT ? OFFSET ?
-        ''', (per_page, offset))
-        
-        rows = cursor.fetchall()
-        conn.close()
-        
-        history = []
-        for row in rows:
-            history.append({
-                'case_type': row[0],
-                'case_number': row[1],
-                'filing_year': row[2],
-                'timestamp': row[3],
-                'success': bool(row[4])
-            })
-        
-        return jsonify({
-            'success': True, 
-            'data': history,
-            'pagination': {
-                'page': page,
-                'per_page': per_page,
-                'total': total_count,
-                'pages': (total_count + per_page - 1) // per_page
+        try:
+            result = source.fetch(query)
+        except Exception:
+            logger.exception("Case source raised for %s", query)
+            result = {"success": False, "source": source.name, "error": "Failed to fetch case data"}
+
+        repo.log_query(
+            query.case_type, query.case_number, query.filing_year, result, bool(result.get("success"))
+        )
+        # Upstream failure (court site/scraper) -> 502, not a bug in this service.
+        return (jsonify(result), 200) if result.get("success") else (jsonify(result), 502)
+
+    @app.get("/api/query-history")
+    def query_history() -> Any:
+        try:
+            page = parse_positive_int(request.args.get("page"), default=1)
+            per_page = parse_positive_int(request.args.get("per_page"), default=20, maximum=MAX_PER_PAGE)
+        except ValidationError as exc:
+            return _error("Invalid pagination parameters", 400, exc.errors)
+
+        items, total = repo.history(page, per_page)
+        return jsonify(
+            {
+                "success": True,
+                "data": items,
+                "pagination": {
+                    "page": page,
+                    "per_page": per_page,
+                    "total": total,
+                    "pages": (total + per_page - 1) // per_page,
+                },
             }
-        })
-        
-    except Exception as e:
-        logger.error(f"Error fetching query history: {str(e)}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+        )
 
-@app.route('/api/stats')
-def get_stats():
-    """Get dashboard statistics"""
-    try:
-        conn = sqlite3.connect(DATABASE)
-        cursor = conn.cursor()
-        
-        # Total queries
-        cursor.execute('SELECT COUNT(*) FROM query_logs')
-        total_queries = cursor.fetchone()[0]
-        
-        # Successful queries
-        cursor.execute('SELECT COUNT(*) FROM query_logs WHERE success = 1')
-        successful_queries = cursor.fetchone()[0]
-        
-        # Failed queries
-        cursor.execute('SELECT COUNT(*) FROM query_logs WHERE success = 0')
-        failed_queries = cursor.fetchone()[0]
-        
-        # Unique cases
-        cursor.execute('SELECT COUNT(DISTINCT case_type || case_number || filing_year) FROM query_logs')
-        unique_cases = cursor.fetchone()[0]
-        
-        # Recent activity (last 7 days)
-        cursor.execute('''
-            SELECT DATE(query_timestamp) as date, COUNT(*) as count
-            FROM query_logs 
-            WHERE query_timestamp >= datetime('now', '-7 days')
-            GROUP BY DATE(query_timestamp)
-            ORDER BY date
-        ''')
-        recent_activity = cursor.fetchall()
-        
-        conn.close()
-        
-        return jsonify({
-            'success': True,
-            'data': {
-                'total_queries': total_queries,
-                'successful_queries': successful_queries,
-                'failed_queries': failed_queries,
-                'unique_cases': unique_cases,
-                'success_rate': round((successful_queries / total_queries * 100) if total_queries > 0 else 0, 2),
-                'recent_activity': [{'date': row[0], 'count': row[1]} for row in recent_activity]
-            }
-        })
-        
-    except Exception as e:
-        logger.error(f"Error fetching stats: {str(e)}")
-        return jsonify({'success': False, 'error': str(e)}), 500
+    @app.get("/api/stats")
+    def get_stats() -> Response:
+        return jsonify({"success": True, "data": repo.stats()})
 
-@app.route('/download/<filename>')
-def download_file(filename):
-    """Mock PDF download endpoint"""
-    try:
-        import tempfile
-        
-        # Create a temporary file with mock content
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
-            f.write(f"DELHI HIGH COURT\n")
-            f.write(f"{'='*50}\n\n")
-            f.write(f"Document: {filename}\n")
-            f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-            f.write("This is a demonstration document.\n")
-            f.write("In a real implementation, this would be an actual court document.\n\n")
-            f.write("CAPTCHA Strategy Notes:\n")
-            f.write("- Use headless browser automation (Playwright/Selenium)\n")
-            f.write("- Implement OCR for CAPTCHA solving\n")
-            f.write("- Consider third-party CAPTCHA solving services\n")
-            f.write("- Implement retry mechanisms with exponential backoff\n")
-            f.write("- Cache session tokens to minimize CAPTCHA encounters\n")
-            temp_path = f.name
-        
-        return send_file(temp_path, as_attachment=True, download_name=filename.replace('.txt', '.pdf'))
-        
-    except Exception as e:
-        logger.error(f"Error serving file {filename}: {str(e)}")
-        return jsonify({'error': 'File not found'}), 404
+    @app.get("/download/<filename>")
+    def download_file(filename: str) -> Any:
+        """Serves a placeholder document for links produced by the mock data source."""
+        if not DOCUMENT_FILENAME_RE.fullmatch(filename):
+            return _error("Document not found", 404)
 
-@app.route('/health')
-def health_check():
-    """Health check endpoint"""
-    return jsonify({
-        'status': 'healthy',
-        'timestamp': datetime.now().isoformat(),
-        'version': '1.0.0'
-    })
+        text = (
+            "DELHI HIGH COURT - DEMONSTRATION DOCUMENT\n"
+            f"{'=' * 50}\n\n"
+            f"Document: {filename}\n"
+            f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n\n"
+            "This placeholder is served because the app is running with mock data.\n"
+            "In live mode, order links point directly at documents on the court website.\n"
+        )
+        return send_file(
+            io.BytesIO(text.encode("utf-8")),
+            mimetype="text/plain",
+            as_attachment=True,
+            download_name=filename[: -len(".pdf")] + ".txt",
+        )
 
-@app.errorhandler(404)
-def not_found(error):
-    return jsonify({'error': 'Endpoint not found'}), 404
+    @app.get("/health")
+    def health_check() -> Any:
+        try:
+            repo.history(1, 1)
+            db_ok = True
+        except Exception:
+            logger.exception("Health check: database unavailable")
+            db_ok = False
+        body = {
+            "status": "healthy" if db_ok else "unhealthy",
+            "database": "ok" if db_ok else "error",
+            "source": source.name,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "version": __version__,
+        }
+        return jsonify(body), (200 if db_ok else 503)
 
-@app.errorhandler(500)
-def internal_error(error):
-    return jsonify({'error': 'Internal server error'}), 500
+    @app.errorhandler(HTTPException)
+    def http_error(exc: HTTPException) -> Any:
+        messages = {404: "Endpoint not found", 405: "Method not allowed", 413: "Request too large"}
+        return _error(messages.get(exc.code or 500, exc.description or "Error"), exc.code or 500)
 
-if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 5000))
-    debug = os.environ.get('FLASK_DEBUG', 'False').lower() == 'true'
-    
-    logger.info(f"Starting Court Data Fetcher on port {port}")
-    logger.info(f"Debug mode: {debug}")
-    logger.info(f"Database: {DATABASE}")
-    
-    app.run(host='0.0.0.0', port=port, debug=debug)
+    @app.errorhandler(Exception)
+    def unhandled_error(exc: Exception) -> Any:
+        logger.exception("Unhandled error")
+        return _error("Internal server error", 500)
+
+    return app
+
+
+if __name__ == "__main__":
+    cfg = Config()
+    logger.info("Starting Court Data Fetcher on %s:%s (debug=%s)", cfg.host, cfg.port, cfg.debug)
+    create_app(cfg).run(host=cfg.host, port=cfg.port, debug=cfg.debug)
