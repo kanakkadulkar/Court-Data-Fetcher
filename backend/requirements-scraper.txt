@@ -1,6 +1,0 @@
-# Optional: needed only for SCRAPER_MODE=live
-# Also requires Google Chrome and the `tesseract` binary on the host.
--r requirements.txt
-selenium==4.54.0
-pytesseract==0.3.13
-pillow==13.0.0

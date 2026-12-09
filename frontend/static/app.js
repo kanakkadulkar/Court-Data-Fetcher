@@ -2,8 +2,11 @@
 
 /*
  * Court Data Fetcher - frontend
- * Sections: utilities · UI primitives (icons, toasts, theme, drawer, modal, tabs)
- *           · data (case types, stats, history, mode) · search flow · boot
+ * Sections: utilities · API client · UI primitives (icons, toasts, theme, drawer, modals)
+ *           · data (case types, stats, history) · CAPTCHA · search & results · boot
+ *
+ * All data comes from the backend, which queries the Delhi High Court website. There is no
+ * demo/fallback data: failures are shown to the user and logged to the console.
  * All server-provided values are escaped before they reach innerHTML (strict CSP, no inline JS).
  */
 (function () {
@@ -12,7 +15,7 @@
     const prefersReducedMotion = () =>
         window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    const MIN_YEAR = 2000;
+    const MIN_YEAR = 1950;
     const CURRENT_YEAR = new Date().getFullYear();
 
     // ---------------------------------------------------------------- utilities
@@ -26,7 +29,7 @@
             .replace(/'/g, '&#39;');
     }
 
-    // Only same-origin relative paths or http(s) URLs may be used as hrefs.
+    // Only same-origin paths or http(s) URLs may be used as hrefs.
     function safeUrl(value) {
         const url = String(value ?? '');
         if (url.startsWith('/') && !url.startsWith('//')) return url;
@@ -35,17 +38,6 @@
             if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
         } catch (_) { /* not a URL */ }
         return '#';
-    }
-
-    async function getJson(url, options) {
-        const response = await fetch(url, options);
-        let body;
-        try {
-            body = await response.json();
-        } catch (_) {
-            body = { success: false, error: `Unexpected response (HTTP ${response.status})` };
-        }
-        return body;
     }
 
     function relativeTime(iso) {
@@ -59,6 +51,50 @@
             if (diff >= seconds) return rtf.format(-Math.round(diff / seconds), unit);
         }
         return 'just now';
+    }
+
+    function hostOf(url) {
+        try { return new URL(url).host; } catch (_) { return 'the court website'; }
+    }
+
+    // --------------------------------------------------------------- API client
+
+    class ApiError extends Error {
+        constructor(message, { status = 0, code = '', details = [] } = {}) {
+            super(message);
+            this.status = status;
+            this.code = code;
+            this.details = details;
+        }
+    }
+
+    /** Fetch JSON from the backend. Resolves with the body on success, throws ApiError otherwise. */
+    async function api(url, options = {}) {
+        let response;
+        try {
+            response = await fetch(url, {
+                ...options,
+                headers: { Accept: 'application/json', ...(options.body ? { 'Content-Type': 'application/json' } : {}) },
+            });
+        } catch (err) {
+            console.error(`[api] ${options.method || 'GET'} ${url} network error`, err);
+            throw new ApiError('Could not reach the server. Check your connection and try again.', { code: 'network' });
+        }
+        let body = null;
+        try {
+            body = await response.json();
+        } catch (_) { /* non-JSON response */ }
+        if (!response.ok || !body || body.success === false) {
+            const message = (body && body.error) || `Unexpected response from the server (HTTP ${response.status}).`;
+            const err = new ApiError(message, {
+                status: response.status,
+                code: (body && body.code) || '',
+                details: (body && body.details) || [],
+            });
+            console.error(`[api] ${options.method || 'GET'} ${url} -> ${response.status}`, body || '(no body)');
+            throw err;
+        }
+        return body;
     }
 
     // --------------------------------------------------------------- UI primitives
@@ -178,7 +214,23 @@
         });
     }
 
-    // Modal ------------------------------------------------------------------------
+    // Modals ---------------------------------------------------------------------
+    function openDialog(dialog) {
+        if (typeof dialog.showModal === 'function') dialog.showModal();
+        else dialog.setAttribute('open', '');
+    }
+
+    function closeOnBackdrop(dialog) {
+        dialog.addEventListener('click', (e) => {
+            // Only clicks on the ::backdrop target the <dialog> itself. Keyboard-activated
+            // buttons report clientX/Y of 0, so coordinates alone can't be trusted.
+            if (e.target !== dialog) return;
+            const r = dialog.getBoundingClientRect();
+            const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+            if (!inside) dialog.close();
+        });
+    }
+
     function initModal() {
         const modal = $('#aboutModal');
         let opener = null;
@@ -186,52 +238,41 @@
             const open = e.target.closest('[data-open-about]');
             if (open) {
                 opener = open;
-                if (typeof modal.showModal === 'function') modal.showModal();
-                else modal.setAttribute('open', '');
+                openDialog(modal);
                 return;
             }
             if (e.target.closest('[data-close-modal]')) modal.close();
         });
-        // Click on the backdrop (outside the dialog box) closes it.
-        modal.addEventListener('click', (e) => {
-            const r = modal.getBoundingClientRect();
-            const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
-            if (!inside) modal.close();
-        });
+        closeOnBackdrop(modal);
         modal.addEventListener('close', () => {
             if (opener && document.contains(opener) && opener.offsetParent !== null) opener.focus();
         });
     }
 
-    // Accessible tabs (arrow keys, Home/End) --------------------------------------
-    function initTabs(root) {
-        const tabs = $$('[role="tab"]', root);
-        const select = (tab, focus = false) => {
-            tabs.forEach((t) => {
-                const selected = t === tab;
-                t.setAttribute('aria-selected', String(selected));
-                t.tabIndex = selected ? 0 : -1;
-                document.getElementById(t.getAttribute('aria-controls')).hidden = !selected;
-            });
-            if (focus) tab.focus();
-        };
-        tabs.forEach((tab, i) => {
-            tab.addEventListener('click', () => select(tab));
-            tab.addEventListener('keydown', (e) => {
-                let next = null;
-                if (e.key === 'ArrowRight') next = tabs[(i + 1) % tabs.length];
-                if (e.key === 'ArrowLeft') next = tabs[(i - 1 + tabs.length) % tabs.length];
-                if (e.key === 'Home') next = tabs[0];
-                if (e.key === 'End') next = tabs[tabs.length - 1];
-                if (next) {
-                    e.preventDefault();
-                    select(next, true);
-                }
-            });
+    /** Promise-based confirm dialog. Resolves true if the user confirms. */
+    function confirmDialog({ title, text, confirmLabel = 'Delete' }) {
+        const dialog = $('#confirmModal');
+        $('#confirmTitle').textContent = title;
+        $('#confirmText').textContent = text;
+        $('[data-confirm="ok"]', dialog).textContent = confirmLabel;
+        const opener = document.activeElement;
+        return new Promise((resolve) => {
+            const onClick = (e) => {
+                const btn = e.target.closest('[data-confirm]');
+                if (btn) dialog.close(btn.dataset.confirm);
+            };
+            dialog.addEventListener('click', onClick);
+            dialog.addEventListener('close', () => {
+                dialog.removeEventListener('click', onClick);
+                if (opener && document.contains(opener)) opener.focus();
+                resolve(dialog.returnValue === 'ok');
+            }, { once: true });
+            dialog.returnValue = '';
+            openDialog(dialog);
+            $('[data-confirm="cancel"]', dialog).focus();
         });
     }
 
-    // "Search" CTAs scroll to the form and focus the first field.
     function initSearchShortcuts() {
         document.addEventListener('click', (e) => {
             const link = e.target.closest('[data-focus-search]');
@@ -245,22 +286,22 @@
 
     // -------------------------------------------------------------------- data
 
-    async function loadMode() {
+    async function loadSource() {
         try {
-            const health = await getJson('/health');
-            const demo = health.source === 'mock_data';
+            const health = await api('/health');
             const badge = $('#modeBadgeNav');
-            badge.innerHTML = demo ? `${icon('info')} Demo data` : `${icon('activity')} Live`;
-            badge.className = `badge ${demo ? 'badge--demo' : 'badge--success'}`;
-            $('#modeNotice').classList.toggle('hidden', !demo);
-        } catch (_) { /* non-essential */ }
+            badge.innerHTML = `${icon('activity')} Live · ${escapeHtml(hostOf(health.source_url))}`;
+            badge.classList.remove('hidden');
+        } catch (_) { /* non-essential; logged by api() */ }
     }
 
     async function loadCaseTypes() {
         const select = $('#caseType');
+        select.disabled = true;
+        select.innerHTML = '<option value="">Loading case types from the court…</option>';
+        setFieldError('case_type', '');
         try {
-            const result = await getJson('/api/case-types');
-            if (!result.success) throw new Error(result.error);
+            const result = await api('/api/case-types');
             select.innerHTML = '<option value="">Select a case type</option>';
             result.data.forEach((caseType) => {
                 const option = document.createElement('option');
@@ -268,9 +309,12 @@
                 option.textContent = caseType.label;
                 select.appendChild(option);
             });
-        } catch (_) {
-            select.innerHTML = '<option value="">Couldn’t load case types</option>';
-            toast('Case types unavailable', 'Check your connection and refresh the page.', 'error');
+            select.disabled = false;
+        } catch (err) {
+            select.innerHTML = '<option value="">Case types unavailable</option>';
+            const errorEl = $('#caseTypeError');
+            errorEl.innerHTML = `${escapeHtml(err.message)} <button class="link-btn" type="button" data-retry-types>Retry</button>`;
+            $('#caseType').closest('.field').classList.add('is-invalid');
         }
     }
 
@@ -316,19 +360,19 @@
     async function loadStats() {
         const container = $('#stats');
         try {
-            const result = await getJson('/api/stats');
-            if (!result.success) throw new Error(result.error);
-            const s = result.data;
+            const s = (await api('/api/stats')).data;
             $$('[data-stat]', container).forEach((el) => {
                 animateNumber(el, Number(s[el.dataset.stat]) || 0, el.dataset.suffix || '');
             });
             renderSparkline(s.recent_activity);
             $('#successBar').style.width = `${Math.min(100, s.success_rate || 0)}%`;
             $('#successCaption').textContent = s.total_queries
-                ? `${s.successful_queries} succeeded · ${s.failed_queries} failed`
-                : 'No queries yet';
+                ? `${s.successful_queries} found · ${s.failed_queries} not found or failed`
+                : 'No searches yet';
+            $('#savedCaption').textContent = `${s.saved_cases} saved ${s.saved_cases === 1 ? 'result' : 'results'}`;
         } catch (_) {
             $$('[data-stat]', container).forEach((el) => { el.textContent = '—'; });
+            $('#successCaption').textContent = 'Stats unavailable';
         } finally {
             container.setAttribute('aria-busy', 'false');
         }
@@ -343,48 +387,155 @@
             </div>`).join('');
     }
 
+    let historyItems = new Map();
+
+    function historyRow(item) {
+        const label = `${item.case_type} ${item.case_number}/${item.filing_year}`;
+        const badge = item.saved
+            ? `<span class="badge badge--accent">${icon('file-text')} Saved</span>`
+            : item.success
+                ? '<span class="badge badge--success">Found</span>'
+                : '<span class="badge badge--danger">Failed</span>';
+        const action = item.saved ? 'Open saved result for' : 'Search again for';
+        return `
+            <li class="history__item">
+                <button class="history__btn" type="button" data-history-id="${item.id}"
+                        aria-label="${escapeHtml(action)} ${escapeHtml(label)}">
+                    <span class="history__dot ${item.success ? 'is-ok' : 'is-fail'}">${icon(item.success ? 'check-circle' : 'x-circle')}</span>
+                    <span class="history__label">
+                        <span class="history__case">${escapeHtml(label)}</span>
+                        <span class="history__time" title="${escapeHtml(new Date(item.timestamp).toLocaleString())}">${escapeHtml(relativeTime(item.timestamp))}</span>
+                        ${!item.success && item.error ? `<span class="history__error">${escapeHtml(item.error)}</span>` : ''}
+                    </span>
+                    ${badge}
+                    ${icon('chevron-right', 'history__chev')}
+                </button>
+                <button class="icon-btn history__delete" type="button" data-delete-history="${item.id}"
+                        aria-label="Delete ${escapeHtml(label)} from history" title="Delete from history">${icon('trash')}</button>
+            </li>`;
+    }
+
     async function loadQueryHistory({ showSkeleton = false } = {}) {
         const container = $('#queryHistory');
         if (showSkeleton) container.innerHTML = historySkeleton();
         container.setAttribute('aria-busy', 'true');
         try {
-            const result = await getJson('/api/query-history?page=1&per_page=8');
-            if (!result.success) throw new Error(result.error);
+            const result = await api('/api/query-history?page=1&per_page=10');
+            historyItems = new Map(result.data.map((item) => [String(item.id), item]));
+            $('#clearHistory').disabled = result.data.length === 0;
             if (!result.data.length) {
                 container.innerHTML = stateBlock({
                     iconName: 'clock',
-                    title: 'No queries yet',
-                    text: 'Your searches will appear here so you can run them again with one click.',
+                    title: 'No searches yet',
+                    text: 'Your searches will appear here. Successful results are saved so you can reopen them without another CAPTCHA.',
                 });
                 return;
             }
-            container.innerHTML = `<ul class="history__list">${result.data.map((item) => `
-                <li class="history__item">
-                    <button class="history__btn" type="button"
-                            data-case-type="${escapeHtml(item.case_type)}"
-                            data-case-number="${escapeHtml(item.case_number)}"
-                            data-filing-year="${escapeHtml(item.filing_year)}"
-                            aria-label="Search again for ${escapeHtml(item.case_type)} ${escapeHtml(item.case_number)} of ${escapeHtml(item.filing_year)}">
-                        <span class="history__dot ${item.success ? 'is-ok' : 'is-fail'}">${icon(item.success ? 'check-circle' : 'x-circle')}</span>
-                        <span class="history__label">
-                            <span class="history__case">${escapeHtml(item.case_type)} ${escapeHtml(item.case_number)}/${escapeHtml(item.filing_year)}</span>
-                            <span class="history__time" title="${escapeHtml(new Date(item.timestamp).toLocaleString())}">${escapeHtml(relativeTime(item.timestamp))}</span>
-                        </span>
-                        <span class="badge ${item.success ? 'badge--success' : 'badge--danger'}">${item.success ? 'Success' : 'Failed'}</span>
-                        ${icon('chevron-right', 'history__chev')}
-                    </button>
-                </li>`).join('')}</ul>`;
-        } catch (_) {
+            container.innerHTML = `<ul class="history__list">${result.data.map(historyRow).join('')}</ul>`;
+        } catch (err) {
             container.innerHTML = stateBlock({
                 iconName: 'alert',
                 tone: 'error',
                 title: 'Couldn’t load history',
-                text: 'Something went wrong while loading recent queries.',
+                text: err.message,
                 action: `<button class="btn btn--secondary btn--sm" type="button" data-retry-history>${icon('refresh')} Try again</button>`,
             });
         } finally {
             container.setAttribute('aria-busy', 'false');
         }
+    }
+
+    async function deleteHistoryItem(id) {
+        try {
+            await api(`/api/query-history/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            toast('Removed from history', '', 'success', 2500);
+        } catch (err) {
+            toast('Couldn’t delete', err.message, 'error');
+        }
+        await Promise.all([loadQueryHistory(), loadStats()]);
+    }
+
+    async function clearHistory() {
+        const ok = await confirmDialog({
+            title: 'Clear all history?',
+            text: 'This permanently deletes every logged search. Saved case results are kept and can still be reopened by searching.',
+            confirmLabel: 'Clear history',
+        });
+        if (!ok) return;
+        try {
+            const result = await api('/api/query-history', { method: 'DELETE' });
+            toast('History cleared', `${result.deleted} ${result.deleted === 1 ? 'entry' : 'entries'} deleted.`, 'success');
+        } catch (err) {
+            toast('Couldn’t clear history', err.message, 'error');
+        }
+        await Promise.all([loadQueryHistory({ showSkeleton: true }), loadStats()]);
+        if ($('#clearHistory').disabled) $('#refreshHistory').focus();
+    }
+
+    // ------------------------------------------------------------------ CAPTCHA
+
+    const captcha = { sessionId: null, expiresAt: 0, timer: null, loading: null };
+
+    function setCaptchaTimer() {
+        clearInterval(captcha.timer);
+        const label = $('#captchaTimer');
+        const tick = () => {
+            const left = Math.max(0, Math.round((captcha.expiresAt - Date.now()) / 1000));
+            if (!captcha.sessionId) {
+                label.textContent = '';
+                return;
+            }
+            if (left <= 0) {
+                clearInterval(captcha.timer);
+                label.textContent = 'Expired — loading a new code…';
+                loadCaptcha();
+                return;
+            }
+            label.textContent = left <= 60 ? `Expires in ${left}s` : '';
+        };
+        tick();
+        captcha.timer = setInterval(tick, 1000);
+    }
+
+    function loadCaptcha({ keepError = false } = {}) {
+        if (captcha.loading) return captcha.loading;
+        const display = $('#captchaDisplay');
+        const wrap = display.closest('.captcha');
+        const refresh = $('#captchaRefresh');
+        captcha.sessionId = null;
+        refresh.disabled = true;
+        wrap.classList.remove('is-stale');
+        display.innerHTML = '<span class="skeleton captcha__skeleton"></span><span class="sr-only">Loading CAPTCHA from the court…</span>';
+        $('#captchaInput').value = '';
+
+        captcha.loading = (async () => {
+            try {
+                const result = await api('/api/search-session', { method: 'POST' });
+                captcha.sessionId = result.session_id;
+                captcha.expiresAt = Date.now() + (result.expires_in - 5) * 1000;
+                const c = result.captcha || {};
+                if (c.kind === 'image' && String(c.value).startsWith('data:image/')) {
+                    display.innerHTML = '';
+                    const img = document.createElement('img');
+                    img.className = 'captcha__img';
+                    img.alt = 'CAPTCHA image from the court website';
+                    img.src = c.value;
+                    display.appendChild(img);
+                } else {
+                    const code = String(c.value || '');
+                    display.innerHTML = `<span class="captcha__code" aria-label="CAPTCHA code: ${escapeHtml(code.split('').join(' '))}">${escapeHtml(code)}</span>`;
+                }
+                setCaptchaTimer();
+                if (!keepError) setFieldError('captcha', '');
+            } catch (err) {
+                display.innerHTML = `<span class="captcha__error">${icon('alert')} Couldn’t load CAPTCHA</span>`;
+                setFieldError('captcha', err.message);
+            } finally {
+                refresh.disabled = false;
+                captcha.loading = null;
+            }
+        })();
+        return captcha.loading;
     }
 
     // ---------------------------------------------------------------- search flow
@@ -393,6 +544,7 @@
         case_type: { input: '#caseType', error: '#caseTypeError', match: /case type/i },
         case_number: { input: '#caseNumber', error: '#caseNumberError', match: /case number/i },
         filing_year: { input: '#filingYear', error: '#filingYearError', match: /year/i },
+        captcha: { input: '#captchaInput', error: '#captchaError', match: /captcha/i },
     };
 
     function setFieldError(name, message) {
@@ -418,6 +570,8 @@
         else if (!Number.isInteger(year) || year < MIN_YEAR || year > CURRENT_YEAR) {
             errors.filing_year = `Between ${MIN_YEAR} and ${CURRENT_YEAR}.`;
         }
+        if (!data.captcha) errors.captcha = 'Type the code shown above.';
+        else if (!/^[A-Za-z0-9]{1,12}$/.test(data.captcha)) errors.captcha = 'Letters and numbers only.';
         return errors;
     }
 
@@ -435,7 +589,7 @@
         return mapped;
     }
 
-    function setLoading(loading) {
+    function setLoading(loading, message = 'Searching the Delhi High Court website…') {
         const btn = $('#searchBtn');
         btn.disabled = loading;
         btn.classList.toggle('is-loading', loading);
@@ -446,6 +600,7 @@
         if (loading) {
             panel.innerHTML = `
                 <div class="results-skeleton" aria-hidden="true">
+                    <span class="skeleton skeleton--line w-80"></span>
                     <span class="skeleton skeleton--line w-30"></span>
                     <span class="skeleton skeleton--title"></span>
                     <div class="info-grid">
@@ -453,11 +608,9 @@
                         <span class="skeleton skeleton--block"></span>
                         <span class="skeleton skeleton--block"></span>
                     </div>
-                    <span class="skeleton skeleton--line w-80"></span>
                     <span class="skeleton skeleton--line w-60"></span>
-                    <span class="skeleton skeleton--line w-40"></span>
                 </div>
-                <span class="sr-only">Loading case details…</span>`;
+                <span class="sr-only">${escapeHtml(message)}</span>`;
         }
     }
 
@@ -465,121 +618,123 @@
         return `
             <section class="info">
                 <h4 class="info__head">${icon(iconName)} ${escapeHtml(title)}</h4>
-                <dl>${rows.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v || 'N/A')}</dd></div>`).join('')}</dl>
+                <dl>${rows.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v || 'Not listed')}</dd></div>`).join('')}</dl>
             </section>`;
     }
 
-    function renderOrders(orders) {
-        if (!orders.length) {
-            return stateBlock({ iconName: 'file-text', title: 'No orders yet', text: 'No orders or judgments have been published for this case.' });
-        }
-        return `<div class="orders">${orders.map((order) => `
-            <article class="order">
-                <span class="order__icon" aria-hidden="true">${icon('file-text')}</span>
-                <div class="order__body">
-                    <div class="order__meta">
-                        <span class="badge badge--accent">${escapeHtml(order.type || 'Order')}</span>
-                        <span class="order__date">${escapeHtml([order.date, order.pages ? `${order.pages} pages` : ''].filter(Boolean).join(' · '))}</span>
-                    </div>
-                    <div class="order__desc">${escapeHtml(order.description)}</div>
-                </div>
-                <a class="btn btn--secondary btn--sm" href="${escapeHtml(safeUrl(order.pdf_link))}"
-                   target="_blank" rel="noopener noreferrer">
-                    ${icon('download')} Download
-                    <span class="sr-only">${escapeHtml(order.type || 'order')} dated ${escapeHtml(order.date)}</span>
-                </a>
-            </article>`).join('')}</div>`;
+    function statusBadge(status) {
+        if (!status) return `<span class="badge badge--neutral">${icon('gavel')} Status not listed</span>`;
+        const tone = /dispos|dismiss|withdrawn|closed/i.test(status) ? 'neutral'
+            : /pend/i.test(status) ? 'warning' : 'accent';
+        return `<span class="badge badge--${tone}">${icon('gavel')} ${escapeHtml(status)}</span>`;
     }
 
-    function renderTimeline(history) {
-        if (!history.length) {
-            return stateBlock({ iconName: 'clock', title: 'No history', text: 'No events have been recorded for this case.' });
-        }
-        return `<ol class="timeline">${history.map((e) => `
-            <li class="timeline__item">
-                <div class="timeline__date">${escapeHtml(e.date)}</div>
-                <div class="timeline__event">${escapeHtml(e.event)}</div>
-            </li>`).join('')}</ol>`;
-    }
-
-    function urgencyBadge(urgency) {
-        if (!urgency) return '';
-        const tone = /very/i.test(urgency) ? 'danger' : /urgent/i.test(urgency) ? 'warning' : 'neutral';
-        return `<span class="badge badge--${tone}">${icon('alert')} ${escapeHtml(urgency)}</span>`;
-    }
-
-    function displayResults(data, source) {
-        const parties = data.parties || {};
-        const orders = Array.isArray(data.orders) ? data.orders : [];
-        const history = Array.isArray(data.case_history) ? data.case_history : [];
-        const panel = $('#resultsPanel');
-
-        panel.innerHTML = `
-            <div class="enter">
+    function renderMatch(match, query) {
+        const links = Array.isArray(match.links) ? match.links : [];
+        const details = Array.isArray(match.details) ? match.details : [];
+        const title = match.case_number || `${query.case_type} ${query.case_number}/${query.filing_year}`;
+        return `
+            <article class="match">
                 <header class="case-head">
                     <div>
-                        <div class="case-head__kicker">${escapeHtml(data.case_type_full || 'Case')}</div>
+                        <div class="case-head__kicker">${escapeHtml(query.case_type)}</div>
                         <h3 class="case-head__title">
-                            <span id="caseNumberText">${escapeHtml(data.case_number)}</span>
-                            <button class="icon-btn copy-btn" type="button" id="copyCase" aria-label="Copy case number" title="Copy case number">${icon('copy')}</button>
+                            <span>${escapeHtml(title)}</span>
+                            <button class="icon-btn copy-btn" type="button" data-copy="${escapeHtml(title)}" aria-label="Copy case number" title="Copy case number">${icon('copy')}</button>
                         </h3>
-                        <div class="case-head__badges">
-                            <span class="badge badge--accent">${icon('gavel')} ${escapeHtml(data.status || 'Unknown status')}</span>
-                            ${urgencyBadge(data.urgency)}
-                            ${source === 'mock_data' ? `<span class="badge badge--demo">${icon('info')} Demo data</span>` : ''}
-                        </div>
+                        <div class="case-head__badges">${statusBadge(match.status)}</div>
                     </div>
                 </header>
 
                 <div class="info-grid">
-                    ${renderInfoBox('users', 'Parties', [['Petitioner', parties.petitioner], ['Respondent', parties.respondent]])}
-                    ${renderInfoBox('calendar', 'Key dates', [['Filed', data.filing_date], ['Next hearing', data.next_hearing]])}
-                    ${renderInfoBox('map-pin', 'Court', [['Bench', data.judge], ['Courtroom', data.court_number]])}
+                    ${renderInfoBox('users', 'Parties', [['Petitioner', match.petitioner], ['Respondent', match.respondent]])}
+                    ${renderInfoBox('calendar', 'Hearings', [['Next date', match.next_date], ['Last date', match.last_date]])}
+                    ${renderInfoBox('map-pin', 'Court', [['Court number', match.court_number]])}
                 </div>
 
-                <div class="tabs">
-                    <div class="tabs__list" role="tablist" aria-label="Case details">
-                        <button class="tabs__tab" type="button" role="tab" id="tab-orders" aria-controls="panel-orders" aria-selected="true">
-                            ${icon('file-text')} Orders <span class="tabs__count">${orders.length}</span>
-                        </button>
-                        <button class="tabs__tab" type="button" role="tab" id="tab-timeline" aria-controls="panel-timeline" aria-selected="false" tabindex="-1">
-                            ${icon('clock')} Timeline <span class="tabs__count">${history.length}</span>
-                        </button>
-                    </div>
-                    <div class="tabs__panel" role="tabpanel" id="panel-orders" aria-labelledby="tab-orders" tabindex="0">${renderOrders(orders)}</div>
-                    <div class="tabs__panel" role="tabpanel" id="panel-timeline" aria-labelledby="tab-timeline" tabindex="0" hidden>${renderTimeline(history)}</div>
+                <div>
+                    <div class="section-label">Orders &amp; documents</div>
+                    ${links.length ? `<div class="links">${links.map((l) => `
+                        <a class="btn btn--secondary btn--sm" href="${escapeHtml(safeUrl(l.url))}" target="_blank" rel="noopener noreferrer">
+                            ${icon('external')} ${escapeHtml(l.label)}
+                            <span class="sr-only">(opens the court website in a new tab)</span>
+                        </a>`).join('')}</div>`
+                        : '<p class="muted">The court listed no document links for this case.</p>'}
+                    ${details.length ? `<ul class="details">${details.map((d) => `<li>${escapeHtml(d)}</li>`).join('')}</ul>` : ''}
                 </div>
-            </div>`;
-
-        initTabs(panel);
-        $('#copyCase').addEventListener('click', async () => {
-            try {
-                await navigator.clipboard.writeText(data.case_number);
-                toast('Copied', `${data.case_number} copied to clipboard.`, 'success', 2500);
-            } catch (_) {
-                toast('Copy failed', 'Your browser blocked clipboard access.', 'error');
-            }
-        });
+            </article>`;
     }
 
-    function displayError(message) {
-        $('#resultsPanel').innerHTML = stateBlock({
+    let lastQuery = null;
+
+    function displayResults(body, query) {
+        const matches = (body.data && Array.isArray(body.data.matches)) ? body.data.matches : [];
+        const when = body.fetched_at ? new Date(body.fetched_at) : null;
+        const whenText = when ? `${relativeTime(body.fetched_at)} (${when.toLocaleString()})` : '';
+        const host = hostOf(body.source_url);
+        const meta = body.saved
+            ? `<div class="result-meta result-meta--saved">
+                   <span class="result-meta__text">${icon('file-text')} Saved result from ${escapeHtml(host)}, fetched ${escapeHtml(whenText)}</span>
+                   <button class="btn btn--secondary btn--sm" type="button" data-refresh-case>${icon('refresh')} Fetch latest</button>
+               </div>`
+            : `<div class="result-meta">
+                   <span class="result-meta__text">${icon('check-circle')} Live from ${escapeHtml(host)} · ${escapeHtml(whenText)}</span>
+                   ${matches.length > 1 ? `<span class="badge badge--neutral">${matches.length} matches</span>` : ''}
+               </div>`;
+
+        $('#resultsPanel').innerHTML = `
+            <div class="enter">
+                ${meta}
+                <div class="matches">${matches.map((m) => renderMatch(m, query)).join('')}</div>
+            </div>`;
+    }
+
+    function displayError(err) {
+        const panel = $('#resultsPanel');
+        if (err.code === 'not_found') {
+            panel.innerHTML = stateBlock({
+                iconName: 'search',
+                title: 'No matching case',
+                text: 'The Delhi High Court website returned no case for these details. Check the case type, number and year, then try again.',
+            });
+            return;
+        }
+        const unavailable = err.code === 'portal_unavailable' || err.code === 'network';
+        panel.innerHTML = stateBlock({
             iconName: 'alert',
             tone: 'error',
-            title: 'We couldn’t fetch that case',
-            text: message,
-            action: `<button class="btn btn--secondary btn--sm" type="button" data-retry-search>${icon('refresh')} Try again</button>`,
+            title: unavailable ? 'The court website isn’t responding' : 'We couldn’t fetch that case',
+            text: err.message,
+            action: `<button class="btn btn--secondary btn--sm" type="button" data-focus-captcha>${icon('refresh')} Try again</button>`,
         });
     }
 
     function revealResults() {
         const panel = $('#resultsPanel');
         const rect = panel.getBoundingClientRect();
-        // On single-column layouts the results sit below the form; bring them into view.
         if (rect.top > window.innerHeight * 0.6 || rect.top < 0) {
             panel.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
         }
         panel.focus({ preventScroll: true });
+    }
+
+    function focusCaptcha() {
+        $('#search').scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+        setTimeout(() => $('#captchaInput').focus({ preventScroll: true }), prefersReducedMotion() ? 0 : 300);
+    }
+
+    function fillForm(query) {
+        const select = $('#caseType');
+        if (![...select.options].some((o) => o.value === query.case_type)) {
+            const option = document.createElement('option');
+            option.value = query.case_type;
+            option.textContent = query.case_type;
+            select.appendChild(option);
+        }
+        select.value = query.case_type;
+        $('#caseNumber').value = query.case_number;
+        $('#filingYear').value = query.filing_year;
+        clearErrors();
     }
 
     let inFlight = false;
@@ -588,8 +743,10 @@
         if (inFlight) return;
         const form = $('#caseForm');
         const data = Object.fromEntries(new FormData(form).entries());
+        data.case_type = $('#caseType').value;
         data.case_number = (data.case_number || '').trim();
         data.filing_year = (data.filing_year || '').trim();
+        data.captcha = (data.captcha || '').trim();
 
         clearErrors();
         const errors = validate(data);
@@ -598,37 +755,77 @@
             $(FIELDS[Object.keys(errors)[0]].input).focus();
             return;
         }
+        if (!captcha.sessionId) {
+            setFieldError('captcha', 'The CAPTCHA is still loading or expired. Type the new code.');
+            await loadCaptcha();
+            $('#captchaInput').focus();
+            return;
+        }
 
+        const query = { case_type: data.case_type, case_number: data.case_number, filing_year: data.filing_year };
+        const sessionId = captcha.sessionId;
+        captcha.sessionId = null; // single use on the server
+        $('#captchaDisplay').closest('.captcha').classList.add('is-stale');
         inFlight = true;
         setLoading(true);
         revealResults();
         try {
-            const result = await getJson('/api/fetch-case', {
+            const body = await api('/api/fetch-case', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(data),
+                body: JSON.stringify({ ...query, session_id: sessionId, captcha: data.captcha }),
             });
-
-            if (result.success) {
-                displayResults(result.data, result.source);
-                toast('Case loaded', result.data.case_number, 'success', 3000);
+            lastQuery = query;
+            displayResults(body, query);
+            const n = body.data.matches.length;
+            toast('Case found', `${n} ${n === 1 ? 'match' : 'matches'} from the Delhi High Court.`, 'success', 3000);
+        } catch (err) {
+            if (err.code === 'captcha_invalid' || err.code === 'captcha_expired') {
+                setFieldError('captcha', err.message);
+                $('#resultsPanel').innerHTML = stateBlock({
+                    iconName: 'shield',
+                    title: 'CAPTCHA not accepted',
+                    text: 'The court rejected the code. A new one has been loaded. Type it and search again.',
+                });
+                focusCaptcha();
+            } else if (err.code === 'invalid_input') {
+                applyServerErrors(err.details);
+                displayError(err);
             } else {
-                const message = result.error || 'Unknown error';
-                if (applyServerErrors(result.details)) {
-                    displayError('Please fix the highlighted fields and try again.');
-                } else {
-                    displayError(message);
-                }
-                toast('Search failed', message, 'error');
+                displayError(err);
+                if (err.code !== 'not_found') toast('Search failed', err.message, 'error');
             }
-            loadQueryHistory();
-            loadStats();
-        } catch (_) {
-            const msg = 'Network error. Check your connection and try again.';
-            displayError(msg);
-            toast('Connection problem', msg, 'error');
         } finally {
             inFlight = false;
+            setLoading(false);
+            loadCaptcha({ keepError: true }); // the code is single-use: always get a fresh one
+            loadQueryHistory();
+            loadStats();
+        }
+    }
+
+    async function openSavedOrPrefill(item) {
+        const query = { case_type: item.case_type, case_number: item.case_number, filing_year: item.filing_year };
+        fillForm(query);
+        if (!item.saved) {
+            $('#resultsPanel').innerHTML = stateBlock({
+                iconName: 'search',
+                title: 'Ready to search again',
+                text: 'The form is filled in. Type the CAPTCHA and press Search to fetch this case from the court.',
+            });
+            focusCaptcha();
+            return;
+        }
+        setLoading(true, 'Loading saved result…');
+        revealResults();
+        try {
+            const params = new URLSearchParams(query);
+            const body = await api(`/api/cases?${params}`);
+            lastQuery = query;
+            displayResults(body, query);
+        } catch (err) {
+            displayError(err);
+            toast('Couldn’t open saved result', err.message, 'error');
+        } finally {
             setLoading(false);
         }
     }
@@ -637,6 +834,7 @@
         const form = $('#caseForm');
         const year = $('#filingYear');
         year.max = String(CURRENT_YEAR);
+        year.min = String(MIN_YEAR);
         year.value = String(CURRENT_YEAR);
 
         form.addEventListener('submit', (e) => {
@@ -644,27 +842,50 @@
             submitSearch();
         });
 
-        // Keep case number numeric and clear a field's error as soon as it's edited.
         $('#caseNumber').addEventListener('input', (e) => {
             const digits = e.target.value.replace(/\D+/g, '').slice(0, 10);
             if (digits !== e.target.value) e.target.value = digits;
+        });
+        $('#captchaInput').addEventListener('input', (e) => {
+            const clean = e.target.value.replace(/[^A-Za-z0-9]+/g, '').slice(0, 12);
+            if (clean !== e.target.value) e.target.value = clean;
         });
         Object.entries(FIELDS).forEach(([name, cfg]) => {
             $(cfg.input).addEventListener('input', () => setFieldError(name, ''));
             $(cfg.input).addEventListener('change', () => setFieldError(name, ''));
         });
+        $('#captchaRefresh').addEventListener('click', () => {
+            loadCaptcha().then(() => $('#captchaInput').focus());
+        });
 
         document.addEventListener('click', (e) => {
-            if (e.target.closest('[data-retry-search]')) submitSearch();
+            if (e.target.closest('[data-retry-types]')) loadCaseTypes();
             if (e.target.closest('[data-retry-history]')) loadQueryHistory({ showSkeleton: true });
+            if (e.target.closest('[data-focus-captcha]')) focusCaptcha();
 
-            const again = e.target.closest('.history__btn');
-            if (again) {
-                $('#caseType').value = again.dataset.caseType;
-                $('#caseNumber').value = again.dataset.caseNumber;
-                $('#filingYear').value = again.dataset.filingYear;
-                $('#search').scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
-                submitSearch();
+            if (e.target.closest('[data-refresh-case]') && lastQuery) {
+                fillForm(lastQuery);
+                focusCaptcha();
+                toast('Type the CAPTCHA', 'Then press Search to fetch the latest data from the court.', 'info', 4000);
+            }
+
+            const copy = e.target.closest('[data-copy]');
+            if (copy) {
+                navigator.clipboard.writeText(copy.dataset.copy).then(
+                    () => toast('Copied', copy.dataset.copy, 'success', 2500),
+                    () => toast('Copy failed', 'Your browser blocked clipboard access.', 'error'),
+                );
+            }
+
+            const del = e.target.closest('[data-delete-history]');
+            if (del) {
+                deleteHistoryItem(del.dataset.deleteHistory);
+                return;
+            }
+            const open = e.target.closest('[data-history-id]');
+            if (open) {
+                const item = historyItems.get(open.dataset.historyId);
+                if (item) openSavedOrPrefill(item);
             }
         });
 
@@ -674,6 +895,7 @@
             await Promise.all([loadQueryHistory({ showSkeleton: true }), loadStats()]);
             btn.disabled = false;
         });
+        $('#clearHistory').addEventListener('click', clearHistory);
     }
 
     // ---------------------------------------------------------------------- boot
@@ -683,11 +905,13 @@
         initNavbar();
         initDrawer();
         initModal();
+        closeOnBackdrop($('#confirmModal'));
         initSearchShortcuts();
         initForm();
 
-        loadMode();
+        loadSource();
         loadCaseTypes();
+        loadCaptcha();
         loadStats();
         loadQueryHistory({ showSkeleton: true });
     });

@@ -1,0 +1,37 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Deploy: Render dashboard -> New -> Blueprint -> pick this repository.
+services:
+  - type: web
+    name: court-data-fetcher
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # Closest Render region to the Delhi High Court's servers.
+    region: singapore
+    # A persistent disk (needed to keep history and saved results across deploys)
+    # requires a paid instance. On the free plan, remove the `disk` block: the app
+    # still works, but the SQLite database is wiped on every deploy/restart.
+    plan: starter
+    healthCheckPath: /health
+    autoDeploy: true
+    disk:
+      name: court-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DATABASE_PATH
+        value: /data/court_data.db
+      # Render terminates TLS in one proxy in front of the app.
+      - key: TRUSTED_PROXIES
+        value: "1"
+      # Protects the whole site with HTTP Basic auth. Render generates a random
+      # password; read it in the dashboard under Environment.
+      - key: BASIC_AUTH_USERNAME
+        value: admin
+      - key: BASIC_AUTH_PASSWORD
+        generateValue: true
+      # With a disk attached Render runs a single instance; keep one worker process
+      # (threads handle concurrency) so SQLite has a single writer process.
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: LOG_LEVEL
+        value: INFO

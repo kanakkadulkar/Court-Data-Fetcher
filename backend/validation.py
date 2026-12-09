@@ -1,4 +1,8 @@
-"""Case types and input validation shared by the API and the scraper."""
+"""Request validation shared by the API routes.
+
+Case types are not hardcoded: the authoritative list comes from the court portal
+(see ``portal.DelhiHighCourtPortal.get_case_types``) and is passed in as ``allowed_types``.
+"""
 
 from __future__ import annotations
 
@@ -7,40 +11,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-MIN_FILING_YEAR = 2000
+MIN_FILING_YEAR = 1950
 MAX_CASE_NUMBER_LENGTH = 10
+MAX_CAPTCHA_LENGTH = 12
 
-# value -> full description
-CASE_TYPES: dict[str, str] = {
-    "CRL.A": "Criminal Appeal",
-    "CRL.M.C": "Criminal Miscellaneous",
-    "W.P.(C)": "Writ Petition (Civil)",
-    "W.P.(CRL)": "Writ Petition (Criminal)",
-    "C.M.": "Civil Miscellaneous",
-    "FAO": "First Appeal from Order",
-    "RFA": "Regular First Appeal",
-    "CS(OS)": "Civil Suit (Original Side)",
-    "CS(COMM)": "Commercial Suit",
-    "CONT.CAS(C)": "Contempt Case (Civil)",
-    "ARB.P.": "Arbitration Petition",
-    "I.A.": "Interlocutory Application",
-    "CRL.REV.P.": "Criminal Revision Petition",
-    "BAIL APPLN.": "Bail Application",
-    "MAT.APP.": "Matrimonial Appeal",
-    "EFA": "Execution First Appeal",
-    "LPA": "Letters Patent Appeal",
-}
-
-# Filenames for mock documents: letters, digits, underscore, dash, dot; must end in .pdf
-DOCUMENT_FILENAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,100}\.pdf$")
-
-
-def case_type_options() -> list[dict[str, str]]:
-    return [{"value": value, "label": f"{value} ({desc})"} for value, desc in CASE_TYPES.items()]
-
-
-def describe_case_type(case_type: str) -> str:
-    return CASE_TYPES.get(case_type, case_type)
+# Shape check used before the portal's list is available, and as a safety net.
+CASE_TYPE_RE = re.compile(r"^[A-Za-z0-9 .()\-&/,]{1,40}$")
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{16,64}$")
 
 
 @dataclass(frozen=True)
@@ -57,17 +34,17 @@ class ValidationError(ValueError):
 
 
 def _as_clean_str(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bool):  # bool is an int subclass; reject explicitly
+    if value is None or isinstance(value, bool):  # bool is an int subclass; reject explicitly
         return ""
     if isinstance(value, (int, str)):
         return str(value).strip()
     return ""
 
 
-def validate_case_query(payload: Any, now: datetime | None = None) -> CaseQuery:
-    """Validate a fetch-case request body. Raises ValidationError listing every problem."""
+def validate_case_query(
+    payload: Any, allowed_types: list[str] | None = None, now: datetime | None = None
+) -> CaseQuery:
+    """Validate case_type / case_number / filing_year. Raises ValidationError listing every problem."""
     if not isinstance(payload, dict):
         raise ValidationError(["Request body must be a JSON object"])
 
@@ -81,7 +58,9 @@ def validate_case_query(payload: Any, now: datetime | None = None) -> CaseQuery:
     errors: list[str] = []
     current_year = (now or datetime.now()).year
 
-    if case_type not in CASE_TYPES:
+    if not CASE_TYPE_RE.fullmatch(case_type) or (
+        allowed_types is not None and case_type not in allowed_types
+    ):
         errors.append("Invalid case type")
 
     if not case_number.isascii() or not case_number.isdigit():
@@ -100,6 +79,22 @@ def validate_case_query(payload: Any, now: datetime | None = None) -> CaseQuery:
         raise ValidationError(errors)
 
     return CaseQuery(case_type=case_type, case_number=case_number, filing_year=filing_year)
+
+
+def validate_captcha_fields(payload: dict[str, Any]) -> tuple[str, str]:
+    """Return (session_id, captcha_answer) or raise ValidationError."""
+    session_id = _as_clean_str(payload.get("session_id"))
+    answer = _as_clean_str(payload.get("captcha"))
+    errors = []
+    if not SESSION_ID_RE.fullmatch(session_id):
+        errors.append("CAPTCHA session is missing or invalid; load a new CAPTCHA")
+    if not answer:
+        errors.append("Enter the CAPTCHA code")
+    elif len(answer) > MAX_CAPTCHA_LENGTH or not answer.isalnum():
+        errors.append("CAPTCHA code looks invalid")
+    if errors:
+        raise ValidationError(errors)
+    return session_id, answer
 
 
 def parse_positive_int(raw: str | None, default: int, maximum: int | None = None) -> int:

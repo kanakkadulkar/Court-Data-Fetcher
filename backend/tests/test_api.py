@@ -1,14 +1,11 @@
+"""End-to-end API tests: Flask app -> real portal client -> fake court over HTTP -> SQLite."""
+
 import sqlite3
 
 import pytest
-from conftest import FailingSource, RaisingSource
 
 from app import create_app
 from config import Config
-
-
-def post_case(client, payload):
-    return client.post("/api/fetch-case", json=payload)
 
 
 def test_index_serves_dashboard_with_security_headers(client):
@@ -21,37 +18,117 @@ def test_index_serves_dashboard_with_security_headers(client):
 
 
 def test_static_assets_served(client):
-    assert client.get("/static/app.js").status_code == 200
-    assert client.get("/static/styles.css").status_code == 200
-    assert client.get("/static/theme.js").status_code == 200
+    for name in ("app.js", "styles.css", "theme.js"):
+        assert client.get(f"/static/{name}").status_code == 200
 
 
-def test_health(client):
-    res = client.get("/health")
-    assert res.status_code == 200
-    body = res.get_json()
+def test_health_reports_real_source(client, fake_court):
+    _, url = fake_court
+    body = client.get("/health").get_json()
     assert body["status"] == "healthy"
-    assert body["database"] == "ok"
-    assert body["source"] == "mock_data"
+    assert body["source"] == "delhi_high_court"
+    assert body["source_url"] == f"{url}/app/get-case-type-status"
 
 
-def test_case_types(client):
+def test_case_types_come_from_portal(client):
     body = client.get("/api/case-types").get_json()
     assert body["success"] is True
-    assert {"value": "FAO", "label": "FAO (First Appeal from Order)"} in body["data"]
+    assert [t["value"] for t in body["data"]] == ["CRL.A.", "W.P.(C)", "ARB. A. (COMM.)"]
+    assert client.get("/api/case-types").headers["Cache-Control"] == "no-store"
 
 
-def test_fetch_case_success_is_logged(client, valid_payload):
-    res = post_case(client, valid_payload)
-    assert res.status_code == 200
-    body = res.get_json()
+def test_case_types_surface_portal_outage(client, fake_court):
+    court, _ = fake_court
+    court.fail_with = 503
+    res = client.get("/api/case-types")
+    assert res.status_code == 502
+    assert res.get_json()["code"] == "portal_unavailable"
+
+
+def test_search_session_returns_captcha(client):
+    body = client.post("/api/search-session").get_json()
     assert body["success"] is True
-    assert body["data"]["case_number"] == "W.P.(C) 1234/2023"
+    assert body["captcha"]["kind"] == "text"
+    assert body["captcha"]["value"].isdigit()
+    assert len(body["session_id"]) >= 16
+    assert body["expires_in"] == 300
 
+
+def test_full_search_saves_and_logs(client, search, valid_payload):
+    res = search(valid_payload)
+    assert res.status_code == 200, res.get_json()
+    body = res.get_json()
+    assert body["source"] == "delhi_high_court"
+    match = body["data"]["matches"][0]
+    assert match["case_number"] == "W.P.(C) - 1234 / 2023"
+    assert match["status"] == "DISPOSED"
+    assert match["petitioner"] == "ACME INDUSTRIES LTD"
+    assert match["respondent"] == "UNION OF INDIA & ORS."
+    assert match["last_date"] == "14/11/2026"
+    assert match["next_date"] == ""
+    assert match["court_number"] == "31"
+    assert match["links"][0]["label"] == "Orders"
+    assert match["links"][0]["url"].endswith("/app/case-type-status-details/abc")
+
+    # Persisted: readable without another CAPTCHA, and flagged in history.
+    saved = client.get("/api/cases", query_string=valid_payload).get_json()
+    assert saved["saved"] is True
+    assert saved["data"]["matches"] == body["data"]["matches"]
     history = client.get("/api/query-history").get_json()
-    assert history["pagination"]["total"] == 1
-    assert history["data"][0]["case_number"] == "1234"
     assert history["data"][0]["success"] is True
+    assert history["data"][0]["saved"] is True
+
+
+def test_wrong_captcha_is_rejected_and_not_logged(client, search, valid_payload):
+    res = search(valid_payload, answer="0000")
+    assert res.status_code == 422
+    assert res.get_json()["code"] == "captcha_invalid"
+    assert client.get("/api/query-history").get_json()["pagination"]["total"] == 0
+
+
+def test_captcha_session_is_single_use(client, valid_payload):
+    session = client.post("/api/search-session").get_json()
+    body = {**valid_payload, "session_id": session["session_id"], "captcha": session["captcha"]["value"]}
+    assert client.post("/api/fetch-case", json=body).status_code == 200
+    again = client.post("/api/fetch-case", json=body)
+    assert again.status_code == 410
+    assert again.get_json()["code"] == "captcha_expired"
+
+
+def test_unknown_session_is_expired(client, valid_payload):
+    res = client.post("/api/fetch-case", json={**valid_payload, "session_id": "x" * 32, "captcha": "1234"})
+    assert res.status_code == 410
+
+
+def test_not_found_is_logged_as_failure(client, search):
+    res = search({"case_type": "CRL.A.", "case_number": "999", "filing_year": "2025"})
+    assert res.status_code == 404
+    assert res.get_json()["code"] == "not_found"
+    item = client.get("/api/query-history").get_json()["data"][0]
+    assert item["success"] is False
+    assert item["saved"] is False
+    assert "No case found" in item["error"]
+
+
+def test_portal_outage_during_search(client, fake_court, valid_payload):
+    court, _ = fake_court
+    session = client.post("/api/search-session").get_json()
+    court.fail_with = 503
+    res = client.post(
+        "/api/fetch-case",
+        json={**valid_payload, "session_id": session["session_id"], "captcha": session["captcha"]["value"]},
+    )
+    # validateCaptcha still works on the fake, but the search GET fails with 503.
+    assert res.status_code == 502
+    assert res.get_json()["code"] == "portal_unavailable"
+
+
+def test_unreachable_portal(tmp_path):
+    cfg = Config(database_path=str(tmp_path / "db.sqlite"), court_base_url="http://127.0.0.1:9", testing=True)
+    client = create_app(cfg).test_client()
+    res = client.post("/api/search-session")
+    assert res.status_code == 502
+    assert "could not be reached" in res.get_json()["error"]
 
 
 @pytest.mark.parametrize(
@@ -69,16 +146,16 @@ def test_fetch_case_rejects_malformed_bodies(client, body, content_type):
     assert res.get_json()["success"] is False
 
 
-def test_fetch_case_rejects_unknown_case_type_and_does_not_log(client, valid_payload):
-    res = post_case(client, {**valid_payload, "case_type": "<img src=x onerror=alert(1)>"})
+def test_case_type_must_exist_on_portal(client, search, valid_payload):
+    res = search({**valid_payload, "case_type": "FAO"})
     assert res.status_code == 400
     assert res.get_json()["error"] == "Invalid case type"
-    assert client.get("/api/query-history").get_json()["pagination"]["total"] == 0
 
 
-def test_fetch_case_accepts_numeric_json_values(client):
-    res = post_case(client, {"case_type": "FAO", "case_number": 7, "filing_year": 2021})
-    assert res.status_code == 200
+def test_missing_captcha_fields(client, valid_payload):
+    res = client.post("/api/fetch-case", json=valid_payload)
+    assert res.status_code == 400
+    assert "CAPTCHA" in res.get_json()["error"]
 
 
 def test_request_too_large(client):
@@ -86,74 +163,63 @@ def test_request_too_large(client):
     assert res.status_code == 413
 
 
-def test_upstream_failure_returns_502_and_is_logged(make_client, valid_payload):
-    client = make_client(FailingSource())
-    res = post_case(client, valid_payload)
-    assert res.status_code == 502
-    assert res.get_json()["error"] == "Upstream unavailable"
-    stats = client.get("/api/stats").get_json()["data"]
-    assert stats["failed_queries"] == 1
-    assert stats["success_rate"] == 0
+def test_saved_case_lookup_and_delete(client, search, valid_payload):
+    assert client.get("/api/cases", query_string=valid_payload).status_code == 404
+    search(valid_payload)
+    assert client.get("/api/cases", query_string=valid_payload).status_code == 200
+    assert client.delete("/api/cases", query_string=valid_payload).status_code == 200
+    assert client.get("/api/cases", query_string=valid_payload).status_code == 404
+    assert client.delete("/api/cases", query_string=valid_payload).status_code == 404
+    assert client.get("/api/cases", query_string={"case_type": "<x>"}).status_code == 400
 
 
-def test_source_exception_is_contained(make_client, valid_payload):
-    client = make_client(RaisingSource())
-    res = post_case(client, valid_payload)
-    assert res.status_code == 502
-    assert "boom" not in res.get_data(as_text=True)
+def test_history_delete_and_clear(client, search, valid_payload):
+    search(valid_payload)
+    search({"case_type": "CRL.A.", "case_number": "7", "filing_year": "2025"})
+    items = client.get("/api/query-history").get_json()["data"]
+    assert len(items) == 2
+
+    assert client.delete(f"/api/query-history/{items[0]['id']}").status_code == 200
+    assert client.delete(f"/api/query-history/{items[0]['id']}").status_code == 404
+    assert client.get("/api/query-history").get_json()["pagination"]["total"] == 1
+
+    cleared = client.delete("/api/query-history").get_json()
+    assert cleared == {"success": True, "deleted": 1}
+    assert client.get("/api/query-history").get_json()["data"] == []
 
 
-def test_stats(client, valid_payload):
+def test_stats(client, search, valid_payload):
     empty = client.get("/api/stats").get_json()["data"]
-    assert empty["total_queries"] == 0 and empty["success_rate"] == 0
+    assert empty["total_queries"] == 0 and empty["success_rate"] == 0 and empty["saved_cases"] == 0
 
-    post_case(client, valid_payload)
-    post_case(client, valid_payload)
-    post_case(client, {**valid_payload, "case_number": "99"})
+    search(valid_payload)
+    search(valid_payload)
+    search({"case_type": "CRL.A.", "case_number": "999", "filing_year": "2025"})
     stats = client.get("/api/stats").get_json()["data"]
     assert stats["total_queries"] == 3
-    assert stats["successful_queries"] == 3
+    assert stats["successful_queries"] == 2
+    assert stats["failed_queries"] == 1
     assert stats["unique_cases"] == 2
+    assert stats["saved_cases"] == 1
     assert stats["today_queries"] == 3
-    assert stats["success_rate"] == 100.0
-    assert sum(day["count"] for day in stats["recent_activity"]) == 3
+    assert stats["success_rate"] == pytest.approx(66.67)
 
 
-def test_unique_cases_does_not_collide_on_concatenation(client):
-    # "FAO" + "12" + "2023" vs "FAO" + "1" + "22023"-style collisions in the old implementation
-    post_case(client, {"case_type": "FAO", "case_number": "12", "filing_year": "2023"})
-    post_case(client, {"case_type": "FAO", "case_number": "122", "filing_year": "2023"})
-    assert client.get("/api/stats").get_json()["data"]["unique_cases"] == 2
-
-
-def test_history_pagination(client, valid_payload):
-    for n in range(1, 6):
-        post_case(client, {**valid_payload, "case_number": str(n)})
+def test_history_pagination(client, search):
+    for _ in range(5):
+        search({"case_type": "CRL.A.", "case_number": "7", "filing_year": "2025"})
     body = client.get("/api/query-history?page=2&per_page=2").get_json()
     assert body["pagination"] == {"page": 2, "per_page": 2, "total": 5, "pages": 3}
-    assert [item["case_number"] for item in body["data"]] == ["3", "2"]  # newest first
-
-    capped = client.get("/api/query-history?per_page=1000").get_json()
-    assert capped["pagination"]["per_page"] == 100
+    assert client.get("/api/query-history?per_page=1000").get_json()["pagination"]["per_page"] == 100
 
 
 @pytest.mark.parametrize("qs", ["per_page=0", "page=0", "page=abc", "per_page=-3"])
 def test_history_invalid_pagination(client, qs):
-    res = client.get(f"/api/query-history?{qs}")
-    assert res.status_code == 400
+    assert client.get(f"/api/query-history?{qs}").status_code == 400
 
 
-def test_download_valid_document(client):
-    res = client.get("/download/order_1234_2023_1.pdf")
-    assert res.status_code == 200
-    assert res.mimetype == "text/plain"
-    assert "order_1234_2023_1.txt" in res.headers["Content-Disposition"]
-    assert b"DEMONSTRATION DOCUMENT" in res.data
-
-
-@pytest.mark.parametrize("name", ["evil.html", "a%20b.pdf", "..%2Fsecret.pdf", "x" * 120 + ".pdf"])
-def test_download_rejects_bad_names(client, name):
-    assert client.get(f"/download/{name}").status_code == 404
+def test_mock_download_route_removed(client):
+    assert client.get("/download/order_1_2023_1.pdf").status_code == 404
 
 
 def test_unknown_route_and_method(client):
@@ -162,19 +228,26 @@ def test_unknown_route_and_method(client):
 
 
 def test_cors_disabled_by_default(client):
-    res = client.get("/api/case-types", headers={"Origin": "https://evil.example"})
+    res = client.get("/api/stats", headers={"Origin": "https://evil.example"})
     assert "Access-Control-Allow-Origin" not in res.headers
 
 
-def test_cors_allowlist(tmp_path):
-    cfg = Config(database_path=str(tmp_path / "c.db"), cors_origins=["https://ok.example"], testing=True)
+def test_cors_allowlist(tmp_path, fake_court):
+    _, url = fake_court
+    cfg = Config(
+        database_path=str(tmp_path / "c.db"),
+        court_base_url=url,
+        cors_origins=["https://ok.example"],
+        testing=True,
+    )
     client = create_app(cfg).test_client()
-    res = client.get("/api/case-types", headers={"Origin": "https://ok.example"})
+    res = client.get("/api/stats", headers={"Origin": "https://ok.example"})
     assert res.headers["Access-Control-Allow-Origin"] == "https://ok.example"
 
 
-def test_works_with_legacy_database(tmp_path, valid_payload):
-    # Databases created by v1.0 had extra tables; the app must still start and use them.
+def test_upgrades_legacy_database(tmp_path, fake_court, valid_payload):
+    """A v1.0 database (query_logs + unused tables) is migrated in place on startup."""
+    _, url = fake_court
     db = tmp_path / "legacy.db"
     with sqlite3.connect(db) as conn:
         conn.execute(
@@ -183,6 +256,50 @@ def test_works_with_legacy_database(tmp_path, valid_payload):
             response_data TEXT, success BOOLEAN DEFAULT TRUE,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"""
         )
+        conn.execute(
+            "INSERT INTO query_logs (case_type, case_number, filing_year, query_timestamp,"
+            " response_data, success) VALUES ('FAO', '1', '2024', '2025-01-01T00:00:00', '{}', 1)"
+        )
         conn.execute("CREATE TABLE case_cache (id INTEGER PRIMARY KEY)")
-    client = create_app(Config(database_path=str(db), testing=True)).test_client()
-    assert post_case(client, valid_payload).status_code == 200
+    client = create_app(Config(database_path=str(db), court_base_url=url, testing=True)).test_client()
+    history = client.get("/api/query-history").get_json()["data"]
+    assert history[0]["case_type"] == "FAO" and history[0]["saved"] is False
+
+
+# Production settings ---------------------------------------------------------------
+def test_basic_auth_protects_everything_but_health(make_client, config):
+    import base64
+    from dataclasses import replace
+
+    client = make_client(replace(config, basic_auth_username="admin", basic_auth_password="s3cret-pass-123"))
+    assert client.get("/health").status_code == 200
+
+    for path in ("/", "/api/stats", "/api/query-history"):
+        resp = client.get(path)
+        assert resp.status_code == 401
+        assert resp.headers["WWW-Authenticate"].startswith("Basic ")
+
+    def auth(user: str, password: str) -> dict[str, str]:
+        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        return {"Authorization": f"Basic {token}"}
+
+    assert client.get("/api/stats", headers=auth("admin", "wrong-password")).status_code == 401
+    assert client.get("/api/stats", headers=auth("other", "s3cret-pass-123")).status_code == 401
+    assert client.get("/api/stats", headers=auth("admin", "s3cret-pass-123")).status_code == 200
+    assert client.get("/", headers=auth("admin", "s3cret-pass-123")).status_code == 200
+
+
+def test_auth_is_off_by_default(client):
+    assert client.get("/api/stats").status_code == 200
+
+
+def test_hsts_only_behind_trusted_https_proxy(make_client, config, client):
+    from dataclasses import replace
+
+    forwarded = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.9"}
+    # Without TRUSTED_PROXIES the forwarded headers are ignored (they could be spoofed).
+    assert "Strict-Transport-Security" not in client.get("/health", headers=forwarded).headers
+
+    proxied = make_client(replace(config, trusted_proxies=1))
+    assert "Strict-Transport-Security" in proxied.get("/health", headers=forwarded).headers
+    assert "Strict-Transport-Security" not in proxied.get("/health").headers

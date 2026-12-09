@@ -1,74 +1,92 @@
 # 🏛️ Court Data Fetcher & Mini-Dashboard
 
-A small web application for looking up case metadata and recent orders from the
-**Delhi High Court**. It provides a search form, a results view (parties, key dates,
-judge, orders and case history), a query history, and a statistics dashboard. Every
-query is logged to SQLite.
+A web app for looking up case status from the **Delhi High Court**. Pick a case type,
+enter the case number and filing year, type the court's CAPTCHA, and the app fetches the
+case **live from the court's public case-status page**: status, parties, next and last
+hearing dates, court number, and links to orders. Results are saved locally so you can
+reopen them from history, and a dashboard summarises your searches.
 
-> **Data source.** By default the app runs in **mock mode** and serves generated,
-> clearly labelled *demo data* — it never contacts the court website. A **live
-> scraping** mode exists but is **experimental**: the court portal sits behind a
-> CAPTCHA and its markup changes, so live mode fails safely (returns an error) rather
-> than inventing data. Review the court website's terms of use before enabling it.
+> **Real data only.** There is no mock or demo mode. Every result comes from
+> `delhihighcourt.nic.in`; if the court returns nothing or can't be reached, the app says
+> so instead of showing placeholder data.
 
 ---
 
 ## Contents
 
-- [Features](#features)
+- [How it works](#how-it-works)
 - [Architecture](#architecture)
 - [Prerequisites](#prerequisites)
 - [Local setup](#local-setup)
 - [Configuration](#configuration)
 - [API](#api)
+- [Database](#database)
 - [Testing, linting & type-checking](#testing-linting--type-checking)
 - [Deployment](#deployment)
-- [Live scraping mode](#live-scraping-mode)
+- [Limitations](#limitations)
 - [Project structure](#project-structure)
 - [License](#license)
 
-## Features
+## How it works
 
-- Search by **case type**, **case number** and **filing year**, with server-side validation.
-- Results view: parties, filing / next-hearing dates, judge, court number, orders with
-  document links, and a case timeline.
-- **Query history** (paginated) and **statistics** — total queries, success rate, unique
-  cases, today's queries, 7-day activity.
-- Deterministic mock data: the same case always returns the same parties and filing date.
-- Hardened HTTP layer: strict Content-Security-Policy, output escaping, request-size
-  limit, JSON errors for every failure, opt-in CORS allowlist.
+The court's search page (`/app/get-case-type-status`) is protected by a CAPTCHA and a
+server-side session. The app acts as a thin client for it:
+
+1. **Case types.** The backend loads the court's search page and reads the list of case
+   types (about 160) from its form. The list is cached for 6 hours.
+2. **CAPTCHA.** When the page loads (and after every search), the backend opens a fresh
+   session with the court and returns the court's CAPTCHA to the browser. The session
+   cookies and CSRF token are stored server-side in SQLite under a random ID for 5 minutes.
+3. **Search.** You type the CAPTCHA. The backend submits it to the court's
+   `validateCaptcha` endpoint, then requests the search results (a DataTables JSON
+   response) in the same session, and parses each row into status, parties, dates, court
+   number and links.
+4. **Save.** Successful results are stored in the `cases` table; every attempt is logged in
+   `query_logs`. History entries with a saved result reopen instantly, with no CAPTCHA.
+
+**The CAPTCHA is always solved by you.** The app shows the court's code and submits what
+you type, exactly as if you searched on the court's own site. It never reads or solves the
+CAPTCHA itself.
 
 ## Architecture
 
 ```
- Browser (frontend/index.html + static/app.js, styles.css)
+ Browser (frontend/index.html + static/app.js, styles.css, theme.js)
      │  fetch /api/*
      ▼
  Flask app  (backend/app.py — create_app factory)
-     ├── validation.py   case types, request validation, pagination parsing
-     ├── scraper.py      CaseSource implementations
-     │     ├── MockCaseSource   (default, offline, deterministic)
-     │     └── LiveCaseSource   (Selenium + Tesseract, experimental)
-     ├── database.py     QueryLogRepository (SQLite)
+     ├── portal.py       DelhiHighCourtPortal: HTTP client + HTML/JSON parsers
+     │                        │  requests (cookies, CSRF token, CAPTCHA, DataTables)
+     │                        ▼
+     │                 delhihighcourt.nic.in/app/get-case-type-status
+     ├── database.py     SQLite: query_logs, cases (saved results), portal_sessions
+     ├── validation.py   request validation (case type checked against the court's list)
      └── config.py       env-driven Config dataclass (+ optional .env)
 ```
 
-- **Frontend** is plain HTML/CSS/JS with no build step, served by Flask. All
-  server-provided values are HTML-escaped before rendering.
-- **Backend** is a Flask app created via `create_app(config, case_source)`, which makes it
-  easy to inject a temporary database and fake sources in tests.
-- **Persistence**: one `query_logs` table. Connections are short-lived per call, so it is
-  safe under gunicorn's threaded workers. Timestamps are stored in UTC.
-- **Status codes**: `400` invalid input, `404` unknown route/document, `405` wrong method,
-  `413` oversized body, `502` the upstream source (court site/scraper) failed, `500`
-  unexpected server error. Bodies are always `{"success": false, "error": "..."}`.
+- **Frontend**: plain HTML/CSS/JS, no build step, served by Flask under a strict CSP. All
+  server values are HTML-escaped. Loading, empty and error states are explicit, and API
+  errors are also logged to the browser console.
+- **Backend**: `create_app(config, portal)` lets tests inject a database path and point
+  the real HTTP client at a fake court server.
+- **Status codes**:
+  - `400` invalid input
+  - `404` no matching case, or nothing saved
+  - `410` CAPTCHA session expired or already used
+  - `413` request body too large
+  - `422` CAPTCHA rejected by the court
+  - `502` the court website failed or changed
+  - `500` unexpected error
+
+  Error bodies are `{"success": false, "error": "...", "code": "..."}`.
 
 ## Prerequisites
 
 - **Python 3.10+** (CI tests 3.10, 3.12 and 3.13)
-- `pip`
+- Outbound HTTPS access to `delhihighcourt.nic.in`
 - Optional: **Docker** for container deployment
-- Optional, live mode only: **Google Chrome** and the **`tesseract`** OCR binary
+
+No API keys, browsers or OCR tools are needed.
 
 ## Local setup
 
@@ -76,9 +94,6 @@ query is logged to SQLite.
 git clone https://github.com/kanakkadulkar/Court-Data-Fetcher.git
 cd Court-Data-Fetcher
 ```
-
-Create a virtual environment and install dependencies (dev requirements include the
-runtime ones plus pytest, ruff and mypy):
 
 ```bash
 python3 -m venv .venv
@@ -92,7 +107,7 @@ source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r backend/requirements-dev.txt
 ```
 
-Optionally create a `.env` (all variables have safe defaults):
+Optionally create a `.env` (all variables have defaults):
 
 ```bash
 cp .env.example .env
@@ -104,55 +119,76 @@ Run the development server:
 python backend/app.py
 ```
 
-Open <http://127.0.0.1:5000>. The SQLite database is created automatically at
-`backend/database/court_data.db` (override with `DATABASE_PATH`). The app can be started
-from any working directory.
+Open <http://127.0.0.1:5000>. The SQLite database is created (or upgraded) automatically
+at `backend/database/court_data.db`.
 
 ## Configuration
 
-All configuration is via environment variables, optionally loaded from a `.env` file in
-the project root. See [`.env.example`](.env.example) for the annotated list.
+All settings are environment variables, optionally loaded from `.env` in the project
+root. See [`.env.example`](.env.example) for descriptions.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SCRAPER_MODE` | `mock` | `mock` (demo data) or `live` (experimental scraper). Any other value fails at startup. |
-| `MOCK_DELAY_SECONDS` | `1.0` | Artificial delay for mock responses so the loading state is visible. `0` disables. |
-| `SCRAPER_TIMEOUT_SECONDS` | `15` | Page-load / wait timeout for live scraping. |
-| `DATABASE_PATH` | `backend/database/court_data.db` | SQLite file path; parent dirs are created. |
-| `HOST` | `127.0.0.1` | Bind address for the dev server (`python backend/app.py`). |
-| `PORT` | `5000` | Port for the dev server. |
-| `FLASK_DEBUG` | `false` | Flask debugger/reloader. **Never enable in production.** |
-| `CORS_ORIGINS` | *(empty)* | Comma-separated origins allowed to call `/api/*` cross-origin. Empty = CORS off (same-origin only). |
+| `COURT_BASE_URL` | `https://delhihighcourt.nic.in` | Court website. Override only for a mirror or test server. |
+| `COURT_TIMEOUT_SECONDS` | `15` | Timeout for each request to the court. |
+| `COURT_USER_AGENT` | `CourtDataFetcher/1.2 (self-hosted)` | User-Agent sent to the court. |
+| `CASE_TYPES_CACHE_SECONDS` | `21600` | How long to cache the court's case-type list. |
+| `CAPTCHA_SESSION_TTL_SECONDS` | `300` | How long a shown CAPTCHA stays usable (30–3600). |
+| `DATABASE_PATH` | `backend/database/court_data.db` | SQLite file; parent dirs are created. |
+| `BASIC_AUTH_PASSWORD` | *(empty)* | If set, the whole site except `/health` requires HTTP Basic auth. **Set this on any public deployment** (min. 12 characters). |
+| `BASIC_AUTH_USERNAME` | `admin` | Username for Basic auth. |
+| `TRUSTED_PROXIES` | `0` | Reverse proxies in front of the app (`1` on Render/Railway/Fly/nginx). Enables correct scheme/IP and HSTS. |
+| `HOST` / `PORT` | `127.0.0.1` / `5000` | Dev server bind address; `PORT` is also used by gunicorn (Docker default `8000`). |
+| `WEB_CONCURRENCY` / `GUNICORN_THREADS` / `GUNICORN_TIMEOUT` | `2` / `4` / `60` | gunicorn workers, threads per worker, request timeout (seconds). |
+| `FLASK_DEBUG` | `false` | Flask debugger. **Never enable in production.** |
+| `CORS_ORIGINS` | *(empty)* | Comma-separated origins allowed to call `/api/*`. |
 | `LOG_LEVEL` | `INFO` | Python logging level. |
 
-No secrets or API keys are required.
+**Removed in 1.2:** `SCRAPER_MODE`, `MOCK_DELAY_SECONDS`, `SCRAPER_TIMEOUT_SECONDS`. The app
+logs a warning at startup if any of them is still set.
 
 ## API
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/` | Dashboard UI |
-| `GET` | `/health` | Health check (DB connectivity, active source, version). `503` if the DB is unavailable. |
-| `GET` | `/api/case-types` | Supported case types `[{value, label}]` |
-| `POST` | `/api/fetch-case` | Body: `{"case_type": "W.P.(C)", "case_number": "1234", "filing_year": "2023"}` |
-| `GET` | `/api/query-history?page=1&per_page=20` | Paginated history, newest first (`per_page` capped at 100) |
-| `GET` | `/api/stats` | Totals, success rate, unique cases, today's count, 7-day activity |
-| `GET` | `/download/<name>.pdf` | Placeholder document (plain text) for mock-mode order links |
+| `GET` | `/health` | DB status, data source URL, version |
+| `GET` | `/api/case-types` | Case types from the court `[{value, label}]` (`502` if the court is unreachable) |
+| `POST` | `/api/search-session` | Opens a court session → `{session_id, captcha: {kind, value}, expires_in}` |
+| `POST` | `/api/fetch-case` | `{case_type, case_number, filing_year, session_id, captcha}` → `{source, source_url, fetched_at, data: {matches: [...]}}` |
+| `GET` | `/api/cases?case_type=&case_number=&filing_year=` | Saved result for a case (`404` if none) |
+| `DELETE` | `/api/cases?case_type=&case_number=&filing_year=` | Delete a saved result |
+| `GET` | `/api/query-history?page=1&per_page=20` | Search log, newest first, with `saved` and `error` per entry |
+| `DELETE` | `/api/query-history/<id>` | Delete one log entry |
+| `DELETE` | `/api/query-history` | Delete all log entries (saved results are kept) |
+| `GET` | `/api/stats` | Totals, success rate, unique cases, saved results, today's count, 7-day activity |
 
-Validation rules for `/api/fetch-case`: `case_type` must be one of the supported types;
-`case_number` is 1–10 ASCII digits and not zero; `filing_year` is between 2000 and the
-current year. Numbers may be sent as JSON numbers or strings. Invalid requests are not
-logged.
+Each item in `matches` has: `case_number`, `status`, `petitioner`, `respondent`,
+`next_date`, `last_date`, `court_number`, `links: [{label, url}]` and `details` (any
+extra lines the court listed). Empty strings mean the court didn't list that field.
 
-Example:
+**Validation:**
+- `case_type` must be one of the court's case types.
+- `case_number` is 1–10 digits and not zero.
+- `filing_year` is between 1950 and the current year.
+- A CAPTCHA session can be used once.
+- Wrong CAPTCHAs and invalid input are not logged.
 
-```bash
-curl -s -X POST http://127.0.0.1:5000/api/fetch-case -H 'Content-Type: application/json' -d '{"case_type":"FAO","case_number":"42","filing_year":"2024"}'
-```
+## Database
+
+SQLite, with three tables. They are created automatically on startup with
+`CREATE TABLE IF NOT EXISTS`, so databases from earlier versions are upgraded in place and
+no separate migration step is needed.
+
+| Table | Purpose |
+| --- | --- |
+| `query_logs` | Every search attempt (success or failure, with the error) |
+| `cases` | Latest successful result per case type, number and year |
+| `portal_sessions` | Pending CAPTCHA sessions (court cookies and token); expire after `CAPTCHA_SESSION_TTL_SECONDS` |
+
+Pending sessions live in SQLite rather than process memory, so a CAPTCHA shown by one
+gunicorn worker can be answered on another.
 
 ## Testing, linting & type-checking
-
-From the project root, with the dev requirements installed:
 
 ```bash
 pytest
@@ -166,37 +202,62 @@ ruff check . && ruff format --check .
 mypy
 ```
 
-The suite (`backend/tests/`) covers input validation, every API endpoint and error path,
-pagination limits, statistics, CORS behaviour, mock-data invariants (determinism, no
-future dates, links matching the download route), HTML parsing for live mode, config
-validation, and compatibility with databases created by v1.0. Tests use a temporary
-SQLite database and never touch the network.
+The tests never contact the real court. `backend/tests/fake_court.py` is a small HTTP
+server that copies the portal's behaviour: session cookie, CSRF token, text CAPTCHA,
+`validateCaptcha` (including `419` for a bad token) and the DataTables JSON search. The
+API tests run the full chain against it: Flask → real `requests` client → fake court →
+SQLite.
 
-**CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, format check,
-mypy, pytest and a gunicorn smoke test on Python 3.10/3.12/3.13, then builds the Docker
-image and checks `/health` in a running container.
+They cover:
+- correct and wrong CAPTCHAs, and expired or reused sessions
+- cases that aren't found, and the court being down or unreachable
+- saved results, deleting and clearing history, and stats
+- validation and config
+- upgrading a database from an earlier version
+
+Parser tests cover the court's row formats, hostile HTML, and layout changes.
+
+**CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, format, mypy,
+pytest and a gunicorn smoke test on Python 3.10/3.12/3.13, then builds and health-checks
+the Docker image.
 
 ## Deployment
 
-### Docker
+Production runs gunicorn with [`backend/gunicorn.conf.py`](backend/gunicorn.conf.py),
+which binds to `0.0.0.0:$PORT` (default `8000`). Wherever you deploy:
 
-```bash
-docker build -t court-data-fetcher .
-```
+- Set **`BASIC_AUTH_PASSWORD`** as a secret. Without it, anyone who finds the URL can run
+  searches through your server and delete your history.
+- Set **`TRUSTED_PROXIES=1`** when a platform or reverse proxy terminates TLS in front of the app.
+- Keep the database on persistent storage (`DATABASE_PATH`, `/data` in Docker).
+- The server needs outbound HTTPS to `delhihighcourt.nic.in`. Hosting in or near India is
+  safest; check that searches work from your chosen region.
 
-```bash
-docker run -d -p 8000:8000 -v court-data:/data --name court-data-fetcher court-data-fetcher
-```
+No build step, migrations or API keys are needed: tables are created on startup.
 
-Or with Compose (reads `.env` if present, persists the DB in a named volume):
+### Render (blueprint included)
+
+[`render.yaml`](render.yaml) defines a Docker web service in Singapore with a 1 GB disk at
+`/data`, a `/health` check, `TRUSTED_PROXIES=1` and a generated `BASIC_AUTH_PASSWORD`.
+
+1. Push the branch to GitHub.
+2. In the Render dashboard choose **New → Blueprint**, select the repository and branch,
+   and apply.
+3. Open the service's **Environment** tab to read the generated password, then open the
+   `https://<service>.onrender.com` URL and sign in as `admin`.
+
+A disk needs a paid instance (`starter`). To try it on the free plan, set `plan: free` and
+delete the `disk` block; the app works, but history is lost on each deploy or restart.
+
+### Docker (any VPS)
 
 ```bash
 docker compose up -d --build
 ```
 
-The image runs gunicorn as a non-root user on port **8000**, stores the database at
-`/data/court_data.db`, and defines a `HEALTHCHECK` against `/health`. It contains only the
-mock-mode runtime dependencies.
+The image runs gunicorn as a non-root user on port **8000**, keeps the database in the
+`/data` volume, and has a `HEALTHCHECK` on `/health`. Put it behind a TLS reverse proxy
+(Caddy, nginx) and set `BASIC_AUTH_PASSWORD` and `TRUSTED_PROXIES=1` in `.env`.
 
 ### Without Docker
 
@@ -205,59 +266,45 @@ pip install -r backend/requirements.txt
 ```
 
 ```bash
-gunicorn --chdir backend --bind 0.0.0.0:8000 --workers 2 --threads 4 wsgi:app
+gunicorn --chdir backend --config backend/gunicorn.conf.py wsgi:app
 ```
 
-Put a reverse proxy (nginx, Caddy, a platform load balancer) in front for TLS. SQLite is
-fine for a single instance; for multiple replicas, use a shared volume on one host or
-migrate `database.py` to a server database.
+SQLite suits a single host. For several replicas, move `database.py` to a server database.
 
-## Live scraping mode
+## Limitations
 
-```bash
-pip install -r backend/requirements-scraper.txt
-```
-
-```bash
-SCRAPER_MODE=live python backend/app.py
-```
-
-Requirements: Google Chrome (Selenium Manager fetches the matching driver) and
-`tesseract` (`brew install tesseract` / `apt-get install tesseract-ocr`).
-
-How it works: headless Chrome opens the case-status page, fills the form, screenshots the
-CAPTCHA element, OCRs it with Tesseract, submits, and parses label/value table rows and
-PDF links from the result. **Caveats:**
-
-- This mode has **not** been verified against the current court portal. The form field
-  names and URL in `scraper.py` come from an older version of the site and will likely
-  need updating; simple OCR also often fails on the CAPTCHA.
-- Any failure returns `success: false` with a `502` — it never falls back to fake data.
-- Respect the website's terms of service and rate limits.
+- **The court's site can change.** Parsing relies on the current form (`case_type`,
+  `case_number`, `case_year`, `captcha-code`, the inline `_token`) and the DataTables
+  columns `ctype`, `pet` and `orderdate`. If the court changes these, searches fail with a
+  clear `502` error rather than wrong data. The parsers are in `backend/portal.py`.
+- **What the court's search returns.** Status, parties, next and last dates, court
+  number, and the links the court includes, such as the orders page. Order PDFs open on
+  the court's website.
+- **Be considerate.** Each search makes three requests to the court. Don't automate bulk
+  lookups, and follow the court website's terms of use.
 
 ## Project structure
 
 ```
 .
 ├── backend/
-│   ├── app.py                   # Flask app factory, routes, error handling
-│   ├── wsgi.py                  # WSGI entry point for gunicorn
-│   ├── config.py                # Environment-driven configuration
-│   ├── database.py              # SQLite query-log repository
-│   ├── scraper.py               # Mock and live case data sources
-│   ├── validation.py            # Case types and input validation
-│   ├── requirements.txt         # Runtime deps
-│   ├── requirements-scraper.txt # + live scraping deps
-│   ├── requirements-dev.txt     # + test/lint/typecheck deps
-│   ├── database/                # Default SQLite location (gitignored)
-│   └── tests/                   # pytest suite
+│   ├── app.py               # Flask app factory, routes, error handling
+│   ├── portal.py            # Delhi High Court client and parsers
+│   ├── database.py          # SQLite: query log, saved cases, CAPTCHA sessions
+│   ├── validation.py        # Request validation
+│   ├── config.py            # Environment-driven configuration
+│   ├── wsgi.py              # gunicorn entry point
+│   ├── gunicorn.conf.py     # production server settings ($PORT, workers, timeout)
+│   ├── requirements.txt     # Runtime deps
+│   ├── requirements-dev.txt # + pytest, ruff, mypy
+│   └── tests/               # pytest suite + fake_court.py
 ├── frontend/
 │   ├── index.html
-│   └── static/{app.js,styles.css}
+│   └── static/{app.js,styles.css,theme.js}
 ├── .github/workflows/ci.yml
-├── Dockerfile · docker-compose.yml · .dockerignore
+├── Dockerfile · docker-compose.yml · .dockerignore · render.yaml
 ├── .env.example
-└── pyproject.toml               # pytest, ruff, mypy config
+└── pyproject.toml
 ```
 
 ## License

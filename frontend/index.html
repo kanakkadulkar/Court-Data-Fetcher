@@ -42,6 +42,8 @@
             <symbol id="i-map-pin" viewBox="0 0 24 24"><path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/></symbol>
             <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
             <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+            <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></symbol>
+            <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
         </defs>
     </svg>
 
@@ -63,7 +65,7 @@
             </nav>
 
             <div class="navbar__actions">
-                <span class="badge badge--demo hidden" id="modeBadgeNav"></span>
+                <span class="badge badge--success hidden" id="modeBadgeNav"></span>
                 <button class="icon-btn" type="button" id="themeToggle" aria-label="Switch to dark theme">
                     <svg class="icon icon--sun"><use href="#i-sun"/></svg>
                     <svg class="icon icon--moon"><use href="#i-moon"/></svg>
@@ -113,10 +115,10 @@
                     <svg class="icon"><use href="#i-landmark"/></svg>
                     Delhi High Court case lookup
                 </span>
-                <h1 class="hero__title">Case status, parties and orders, <span class="text-gradient">in&nbsp;seconds.</span></h1>
+                <h1 class="hero__title">Case status, parties and hearings, <span class="text-gradient">straight from the&nbsp;court.</span></h1>
                 <p class="hero__lead">
-                    Search by case type, number and filing year to see parties, hearing dates,
-                    the bench and downloadable orders. Every search is logged so you can revisit it.
+                    Search the Delhi High Court by case type, number and filing year to see status, parties,
+                    hearing dates and links to orders. Results are saved so you can reopen them instantly.
                 </p>
                 <div class="hero__ctas">
                     <a class="btn btn--primary btn--lg" href="#search" data-focus-search>
@@ -129,14 +131,14 @@
                     </a>
                 </div>
                 <ul class="hero__points">
-                    <li><svg class="icon"><use href="#i-users"/></svg> Parties &amp; bench</li>
+                    <li><svg class="icon"><use href="#i-users"/></svg> Parties &amp; status</li>
                     <li><svg class="icon"><use href="#i-calendar"/></svg> Hearing dates</li>
-                    <li><svg class="icon"><use href="#i-file-text"/></svg> Orders &amp; judgments</li>
-                    <li><svg class="icon"><use href="#i-shield"/></svg> Validated input</li>
+                    <li><svg class="icon"><use href="#i-file-text"/></svg> Links to orders</li>
+                    <li><svg class="icon"><use href="#i-shield"/></svg> Saved locally</li>
                 </ul>
-                <div class="notice hidden" id="modeNotice" role="note">
+                <div class="notice notice--info" id="modeNotice" role="note">
                     <svg class="icon"><use href="#i-info"/></svg>
-                    <span>You're viewing <strong>generated demo data</strong>. Nothing is fetched from the court website.</span>
+                    <span>Results are fetched <strong>live from the Delhi High Court website</strong>. You'll type the court's CAPTCHA for each search.</span>
                     <button class="link-btn" type="button" data-open-about>Learn more</button>
                 </div>
             </div>
@@ -171,7 +173,7 @@
                             <span class="stat__icon stat__icon--violet"><svg class="icon"><use href="#i-hash"/></svg></span>
                         </div>
                         <div class="stat__value" id="uniqueCases" data-stat="unique_cases"><span class="skeleton skeleton--num"></span></div>
-                        <div class="stat__foot">Distinct type / number / year</div>
+                        <div class="stat__foot" id="savedCaption">Distinct type / number / year</div>
                     </article>
                     <article class="card stat">
                         <div class="stat__head">
@@ -202,8 +204,8 @@
                             <label class="field__label" for="caseType">Case type</label>
                             <div class="control control--select">
                                 <svg class="icon control__icon"><use href="#i-scale"/></svg>
-                                <select id="caseType" name="case_type" required aria-describedby="caseTypeError">
-                                    <option value="">Loading case types…</option>
+                                <select id="caseType" name="case_type" required aria-describedby="caseTypeError" disabled>
+                                    <option value="">Loading case types from the court…</option>
                                 </select>
                             </div>
                             <p class="field__error" id="caseTypeError"></p>
@@ -225,11 +227,34 @@
                                 <label class="field__label" for="filingYear">Filing year</label>
                                 <div class="control">
                                     <svg class="icon control__icon"><use href="#i-calendar"/></svg>
-                                    <input type="number" id="filingYear" name="filing_year" min="2000"
+                                    <input type="number" id="filingYear" name="filing_year" min="1950"
                                            placeholder="e.g. 2024" required aria-describedby="filingYearError">
                                 </div>
                                 <p class="field__error" id="filingYearError"></p>
                             </div>
+                        </div>
+
+                        <div class="field" id="captchaField">
+                            <div class="field__label-row">
+                                <label class="field__label" for="captchaInput">Court CAPTCHA</label>
+                                <span class="field__hint" id="captchaTimer" aria-live="off"></span>
+                            </div>
+                            <div class="captcha">
+                                <div class="captcha__display" id="captchaDisplay" aria-live="polite">
+                                    <span class="skeleton captcha__skeleton"></span>
+                                </div>
+                                <button class="icon-btn" type="button" id="captchaRefresh" aria-label="Get a new CAPTCHA" title="Get a new CAPTCHA">
+                                    <svg class="icon"><use href="#i-refresh"/></svg>
+                                </button>
+                            </div>
+                            <div class="control">
+                                <svg class="icon control__icon"><use href="#i-shield"/></svg>
+                                <input type="text" id="captchaInput" name="captcha" inputmode="numeric"
+                                       autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="12"
+                                       placeholder="Type the code shown above" required aria-describedby="captchaError captchaHelp">
+                            </div>
+                            <p class="field__help" id="captchaHelp">The court requires this for every search. It is sent to the court as you type it.</p>
+                            <p class="field__error" id="captchaError"></p>
                         </div>
 
                         <button type="submit" class="btn btn--primary btn--block btn--lg" id="searchBtn">
@@ -252,7 +277,7 @@
                             <svg class="icon"><use href="#i-file-text"/></svg>
                         </div>
                         <h3 class="state__title">No case selected yet</h3>
-                        <p class="state__text">Enter a case type, number and filing year to see parties, hearing dates, the bench and downloadable orders.</p>
+                        <p class="state__text">Choose a case type, enter the number and year, type the court's CAPTCHA and search. Results come straight from the Delhi High Court website.</p>
                     </div>
                 </div>
             </div>
@@ -264,12 +289,18 @@
                 <div class="section__head">
                     <div>
                         <h2 class="section__title" id="historyTitle">Recent queries</h2>
-                        <p class="section__subtitle">Select a query to run it again.</p>
+                        <p class="section__subtitle">Open a saved result instantly, or search again for fresh data.</p>
                     </div>
-                    <button class="btn btn--secondary btn--sm" type="button" id="refreshHistory">
-                        <svg class="icon"><use href="#i-refresh"/></svg>
-                        Refresh
-                    </button>
+                    <div class="section__actions">
+                        <button class="btn btn--ghost btn--sm" type="button" id="clearHistory">
+                            <svg class="icon"><use href="#i-trash"/></svg>
+                            Clear all
+                        </button>
+                        <button class="btn btn--secondary btn--sm" type="button" id="refreshHistory">
+                            <svg class="icon"><use href="#i-refresh"/></svg>
+                            Refresh
+                        </button>
+                    </div>
                 </div>
                 <div class="card history" id="queryHistory" aria-live="polite" aria-busy="true"></div>
             </div>
@@ -297,12 +328,27 @@
             </button>
         </div>
         <div class="modal__body">
-            <p><strong>Demo mode (default).</strong> The app generates realistic, consistent sample data for each case, so it works offline and never contacts the court website. Results are labelled <span class="badge badge--demo">Demo data</span></p>
-            <p><strong>Live mode (experimental).</strong> A headless browser opens the court's case-status page, solves the CAPTCHA with OCR and reads the results. If anything fails it reports an error instead of guessing.</p>
-            <p class="muted">Every search, successful or not, is logged locally to power the dashboard and history.</p>
+            <p><strong>Where results come from.</strong> Every search is sent to the Delhi High Court's public case-status page (delhihighcourt.nic.in). Nothing is generated or guessed: if the court returns no match, or can't be reached, you'll see that.</p>
+            <p><strong>Why the CAPTCHA?</strong> The court protects its search with a CAPTCHA. This app shows you the court's code and submits what you type, exactly as if you searched on the court's site. It never solves the CAPTCHA for you.</p>
+            <p><strong>What's stored.</strong> Successful results are saved in this app's local database so you can reopen them from history without searching again. Every search attempt is logged for the dashboard. You can delete history at any time.</p>
+            <p class="muted">Always confirm important details on the official court website.</p>
         </div>
         <div class="modal__footer">
             <button class="btn btn--primary" type="button" data-close-modal>Got it</button>
+        </div>
+    </dialog>
+
+    <dialog class="modal modal--sm" id="confirmModal" aria-labelledby="confirmTitle">
+        <div class="modal__header">
+            <span class="card__icon card__icon--danger"><svg class="icon"><use href="#i-trash"/></svg></span>
+            <h2 class="modal__title" id="confirmTitle">Clear all history?</h2>
+        </div>
+        <div class="modal__body">
+            <p id="confirmText">This permanently deletes every logged search. Saved case results are kept.</p>
+        </div>
+        <div class="modal__footer">
+            <button class="btn btn--secondary" type="button" value="cancel" data-confirm="cancel">Cancel</button>
+            <button class="btn btn--danger" type="button" value="confirm" data-confirm="ok">Delete</button>
         </div>
     </dialog>
 
