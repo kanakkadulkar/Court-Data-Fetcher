@@ -381,6 +381,9 @@ def create_app(config: Config | None = None, portal: CourtPortal | None = None) 
         body = {
             "status": "healthy" if db_ok else "unhealthy",
             "database": "ok" if db_ok else "error",
+            "database_backend": "postgresql" if repo.dialect == "postgres" else "sqlite",
+            # SQLite on a serverless host lives in per-instance temporary storage.
+            "persistent_storage": repo.dialect == "postgres" or not config.on_vercel,
             "source": court.name,
             "source_url": court.search_url,
             "timestamp": datetime.now(timezone.utc).isoformat(),

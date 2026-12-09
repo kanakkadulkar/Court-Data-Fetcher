@@ -156,7 +156,7 @@ logs a warning at startup if any of them is still set.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | DB status, data source URL, version |
+| `GET` | `/health` | DB status and backend (`sqlite`/`postgresql`), whether storage is persistent, data source URL, version |
 | `GET` | `/api/case-types` | Case types from the court `[{value, label}]` (`502` if the court is unreachable) |
 | `POST` | `/api/search-session` | Opens a court session → `{session_id, captcha: {kind, value}, expires_in}` |
 | `POST` | `/api/fetch-case` | `{case_type, case_number, filing_year, session_id, captcha}` → `{source, source_url, fetched_at, data: {matches: [...]}}` |

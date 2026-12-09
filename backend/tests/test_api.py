@@ -364,7 +364,10 @@ def test_vercel_without_password_is_locked(make_client, config):
     from dataclasses import replace
 
     locked = make_client(replace(config, on_vercel=True, testing=False))
-    assert locked.get("/health").status_code == 200
+    health = locked.get("/health")
+    assert health.status_code == 200
+    assert health.get_json()["database_backend"] == "sqlite"
+    assert health.get_json()["persistent_storage"] is False
     res = locked.get("/api/stats")
     assert res.status_code == 503
     assert res.get_json()["code"] == "not_configured"
@@ -390,4 +393,7 @@ def test_full_flow_on_postgres(make_client, config, postgres_url, valid_payload)
     assert history["data"][0]["saved"] is True
     stats = client.get("/api/stats").get_json()["data"]
     assert stats["total_queries"] == 1 and stats["saved_cases"] == 1
-    assert client.get("/health").get_json()["database"] == "ok"
+    health = client.get("/health").get_json()
+    assert health["database"] == "ok"
+    assert health["database_backend"] == "postgresql"
+    assert health["persistent_storage"] is True
