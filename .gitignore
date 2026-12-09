@@ -19,3 +19,6 @@ backend/database/*.db
 .DS_Store
 .idea/
 .vscode/
+.vercel
+.env*
+!.env.example
