@@ -2,6 +2,17 @@
 name = "court-data-fetcher"
 version = "1.2.0"
 requires-python = ">=3.10"
+# Keep in sync with backend/requirements.txt (Docker/CI install from that file; Vercel
+# installs from here). test_requirements_in_sync checks they match.
+dependencies = [
+    "Flask==3.1.3",
+    "flask-cors==6.0.5",
+    "python-dotenv==1.2.4",
+    "gunicorn==27.0.1",
+    "requests==2.34.2",
+    "beautifulsoup4==4.15.0",
+    "psycopg[binary]==3.3.10",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
@@ -16,10 +27,11 @@ extend-exclude = ["backend/venv"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S"]
-ignore = ["S101", "S311"]  # asserts in tests; `random` is fine for mock data
+ignore = ["S101"]  # asserts in tests
 
 [tool.ruff.lint.per-file-ignores]
 "backend/tests/*" = ["S"]
+"index.py" = ["E402"]
 
 [tool.mypy]
 python_version = "3.10"

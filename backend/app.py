@@ -8,14 +8,17 @@ Production:    gunicorn --chdir backend wsgi:app
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
 import secrets
+import time
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from flask import Flask, Response, jsonify, render_template, request
 from flask_cors import CORS
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -108,8 +111,21 @@ def create_app(config: Config | None = None, portal: CourtPortal | None = None) 
             "BASIC_AUTH_PASSWORD is not set: anyone who can reach this server can search and delete history."
         )
 
-    repo = QueryLogRepository(config.database_path)
+    repo = QueryLogRepository(config.database_path, config.database_url)
     repo.init_schema()
+    if config.on_vercel and not config.database_url:
+        logger.warning(
+            "Running on Vercel without DATABASE_URL: history is stored in temporary per-instance "
+            "storage and will be lost. Connect a Postgres database to keep it."
+        )
+    if config.on_vercel and not config.database_url and not config.secret_key:
+        logger.warning("Set SECRET_KEY on Vercel so CAPTCHA sessions work across function instances.")
+    # CAPTCHA sessions are signed tokens held by the browser, so any instance can complete a
+    # search that another one started (serverless, several gunicorn workers).
+    signer = URLSafeTimedSerializer(
+        config.secret_key or repo.get_or_create_secret("captcha_signing_key"),
+        salt="court-portal-session",
+    )
     court: CourtPortal = portal or DelhiHighCourtPortal(
         base_url=config.court_base_url,
         timeout_seconds=config.court_timeout_seconds,
@@ -136,9 +152,26 @@ def create_app(config: Config | None = None, portal: CourtPortal | None = None) 
         password_ok = hmac.compare_digest((auth.password or "").encode(), config.basic_auth_password.encode())
         return user_ok and password_ok
 
+    must_lock = config.on_vercel and not config.basic_auth_password and not config.allow_public_access
+    if must_lock:
+        logger.error("BASIC_AUTH_PASSWORD is not set: refusing to serve the app publicly on Vercel.")
+
     @app.before_request
     def require_basic_auth() -> Response | None:
-        if not config.basic_auth_password or request.path == "/health":
+        if request.path == "/health":
+            return None
+        if must_lock:
+            response = jsonify(
+                {
+                    "success": False,
+                    "error": "This deployment is locked: set BASIC_AUTH_PASSWORD "
+                    "(or ALLOW_PUBLIC_ACCESS=true) in the project's environment variables.",
+                    "code": "not_configured",
+                }
+            )
+            response.status_code = 503
+            return response
+        if not config.basic_auth_password:
             return None
         if credentials_ok():
             return None
@@ -182,11 +215,8 @@ def create_app(config: Config | None = None, portal: CourtPortal | None = None) 
         except PortalError as exc:
             logger.error("Could not start court session: %s", exc)
             return _error(str(exc), 502, code="portal_unavailable")
-        session_id = secrets.token_urlsafe(24)
-        repo.put_session(
-            session_id,
-            {"token": state.token, "cookies": state.cookies},
-            config.captcha_session_ttl_seconds,
+        session_id = signer.dumps(
+            {"token": state.token, "cookies": state.cookies, "nonce": secrets.token_urlsafe(8)}
         )
         return jsonify(
             {
@@ -206,11 +236,16 @@ def create_app(config: Config | None = None, portal: CourtPortal | None = None) 
         except ValidationError as exc:
             return _error(exc.errors[0], 400, exc.errors, code="invalid_input")
 
-        stored = repo.pop_session(session_id)
-        if stored is None:
-            return _error(
-                "The CAPTCHA has expired. Enter the new code and search again.", 410, code="captcha_expired"
-            )
+        expired = _error(
+            "The CAPTCHA has expired. Enter the new code and search again.", 410, code="captcha_expired"
+        )
+        try:
+            stored = signer.loads(session_id, max_age=int(config.captcha_session_ttl_seconds))
+        except BadSignature:  # tampered, or SignatureExpired (older than the TTL)
+            return expired
+        digest = hashlib.sha256(session_id.encode()).hexdigest()
+        if not repo.claim_session(digest, time.time() + config.captcha_session_ttl_seconds):
+            return expired  # each CAPTCHA can be used once
         state = PortalSession(token=stored["token"], cookies=stored["cookies"])
 
         def log_failure(message: str, code: str) -> None:

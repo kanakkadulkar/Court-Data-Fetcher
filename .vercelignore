@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+backend/venv
+.env
+.env.*
+!.env.example
+.claude
+.pytest_cache
+.mypy_cache
+.ruff_cache
+**/__pycache__
+backend/database
+*.db

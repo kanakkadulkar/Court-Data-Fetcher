@@ -17,7 +17,8 @@ MAX_CAPTCHA_LENGTH = 12
 
 # Shape check used before the portal's list is available, and as a safety net.
 CASE_TYPE_RE = re.compile(r"^[A-Za-z0-9 .()\-&/,]{1,40}$")
-SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{16,64}$")
+# Signed tokens (itsdangerous, URL-safe base64 plus "." separators) carrying the court session.
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_\-.]{16,8192}$")
 
 
 @dataclass(frozen=True)

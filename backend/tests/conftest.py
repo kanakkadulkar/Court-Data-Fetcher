@@ -54,3 +54,29 @@ def search(client, fake_court):
         )
 
     return _search
+
+
+@pytest.fixture(scope="session")
+def postgres_server_url(tmp_path_factory):
+    """A PostgreSQL URL for tests: $TEST_DATABASE_URL (CI), else a throwaway local server
+    via the optional `pgserver` package. Skipped when neither is available."""
+    import os
+
+    url = os.environ.get("TEST_DATABASE_URL")
+    if url:
+        yield url
+        return
+    pgserver = pytest.importorskip("pgserver", reason="set TEST_DATABASE_URL or pip install pgserver")
+    server = pgserver.get_server(str(tmp_path_factory.mktemp("pg")), cleanup_mode="stop")
+    yield server.get_uri()
+    server.cleanup()
+
+
+@pytest.fixture
+def postgres_url(postgres_server_url):
+    """The test database, emptied before each test."""
+    import psycopg
+
+    with psycopg.connect(postgres_server_url) as conn:
+        conn.execute("DROP TABLE IF EXISTS query_logs, cases, used_sessions, app_meta")
+    return postgres_server_url

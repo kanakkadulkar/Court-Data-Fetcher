@@ -303,3 +303,91 @@ def test_hsts_only_behind_trusted_https_proxy(make_client, config, client):
     proxied = make_client(replace(config, trusted_proxies=1))
     assert "Strict-Transport-Security" in proxied.get("/health", headers=forwarded).headers
     assert "Strict-Transport-Security" not in proxied.get("/health").headers
+
+
+# Serverless behaviour ---------------------------------------------------------------
+def test_captcha_session_works_on_another_instance(make_client, config, valid_payload):
+    """Serverless: the CAPTCHA may be shown by one instance and answered on another."""
+    first, second = make_client(), make_client()
+    session = first.post("/api/search-session").get_json()
+    res = second.post(
+        "/api/fetch-case",
+        json={**valid_payload, "session_id": session["session_id"], "captcha": session["captcha"]["value"]},
+    )
+    assert res.status_code == 200, res.get_json()
+
+
+def test_tampered_or_foreign_session_token_is_rejected(make_client, config, tmp_path, valid_payload):
+    from dataclasses import replace
+
+    client = make_client()
+    session = client.post("/api/search-session").get_json()
+    token = session["session_id"]
+    tampered = token[:-2] + ("AA" if not token.endswith("AA") else "BB")
+    body = {**valid_payload, "captcha": session["captcha"]["value"]}
+    assert client.post("/api/fetch-case", json={**body, "session_id": tampered}).status_code == 410
+
+    # A deployment with a different key (different database, no SECRET_KEY) can't use it.
+    other = make_client(replace(config, database_path=str(tmp_path / "other.db")))
+    assert other.post("/api/fetch-case", json={**body, "session_id": token}).status_code == 410
+
+
+def test_captcha_session_expires(make_client, config, valid_payload, monkeypatch):
+    import itsdangerous.timed
+
+    client = make_client()
+    session = client.post("/api/search-session").get_json()
+    real_time = itsdangerous.timed.time.time
+    monkeypatch.setattr(itsdangerous.timed.time, "time", lambda: real_time() + 10_000)
+    res = client.post(
+        "/api/fetch-case",
+        json={**valid_payload, "session_id": session["session_id"], "captcha": session["captcha"]["value"]},
+    )
+    assert res.status_code == 410
+
+
+def test_secret_key_env_is_used(make_client, config, tmp_path, valid_payload):
+    from dataclasses import replace
+
+    key = "k" * 40
+    a = make_client(replace(config, secret_key=key))
+    b = make_client(replace(config, secret_key=key, database_path=str(tmp_path / "b.db")))
+    session = a.post("/api/search-session").get_json()
+    res = b.post(
+        "/api/fetch-case",
+        json={**valid_payload, "session_id": session["session_id"], "captcha": session["captcha"]["value"]},
+    )
+    assert res.status_code == 200
+
+
+def test_vercel_without_password_is_locked(make_client, config):
+    from dataclasses import replace
+
+    locked = make_client(replace(config, on_vercel=True, testing=False))
+    assert locked.get("/health").status_code == 200
+    res = locked.get("/api/stats")
+    assert res.status_code == 503
+    assert res.get_json()["code"] == "not_configured"
+    assert locked.get("/").status_code == 503
+
+    public = make_client(replace(config, on_vercel=True, allow_public_access=True))
+    assert public.get("/api/stats").status_code == 200
+
+
+def test_full_flow_on_postgres(make_client, config, postgres_url, valid_payload):
+    from dataclasses import replace
+
+    client = make_client(replace(config, database_url=postgres_url))
+    session = client.post("/api/search-session").get_json()
+    body = {**valid_payload, "session_id": session["session_id"], "captcha": session["captcha"]["value"]}
+    assert client.post("/api/fetch-case", json=body).status_code == 200
+    assert client.post("/api/fetch-case", json=body).status_code == 410  # single use
+
+    saved = client.get("/api/cases", query_string=valid_payload).get_json()
+    assert saved["saved"] is True
+    history = client.get("/api/query-history").get_json()
+    assert history["pagination"]["total"] == 1
+    assert history["data"][0]["saved"] is True
+    stats = client.get("/api/stats").get_json()["data"]
+    assert stats["total_queries"] == 1 and stats["saved_cases"] == 1
+    assert client.get("/health").get_json()["database"] == "ok"

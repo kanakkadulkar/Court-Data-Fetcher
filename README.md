@@ -35,8 +35,10 @@ server-side session. The app acts as a thin client for it:
 1. **Case types.** The backend loads the court's search page and reads the list of case
    types (about 160) from its form. The list is cached for 6 hours.
 2. **CAPTCHA.** When the page loads (and after every search), the backend opens a fresh
-   session with the court and returns the court's CAPTCHA to the browser. The session
-   cookies and CSRF token are stored server-side in SQLite under a random ID for 5 minutes.
+   session with the court and returns the court's CAPTCHA to the browser, together with a
+   signed token that carries the court's session cookies and CSRF token. The token is valid
+   for 5 minutes and can be used once. Because the browser holds it, any server instance can
+   finish the search (several gunicorn workers, or serverless functions on Vercel).
 3. **Search.** You type the CAPTCHA. The backend submits it to the court's
    `validateCaptcha` endpoint, then requests the search results (a DataTables JSON
    response) in the same session, and parses each row into status, parties, dates, court
@@ -59,7 +61,7 @@ CAPTCHA itself.
      │                        │  requests (cookies, CSRF token, CAPTCHA, DataTables)
      │                        ▼
      │                 delhihighcourt.nic.in/app/get-case-type-status
-     ├── database.py     SQLite: query_logs, cases (saved results), portal_sessions
+     ├── database.py     SQLite or PostgreSQL: query_logs, cases, used_sessions, app_meta
      ├── validation.py   request validation (case type checked against the court's list)
      └── config.py       env-driven Config dataclass (+ optional .env)
 ```
@@ -134,7 +136,10 @@ root. See [`.env.example`](.env.example) for descriptions.
 | `COURT_USER_AGENT` | `CourtDataFetcher/1.2 (self-hosted)` | User-Agent sent to the court. |
 | `CASE_TYPES_CACHE_SECONDS` | `21600` | How long to cache the court's case-type list. |
 | `CAPTCHA_SESSION_TTL_SECONDS` | `300` | How long a shown CAPTCHA stays usable (30–3600). |
-| `DATABASE_PATH` | `backend/database/court_data.db` | SQLite file; parent dirs are created. |
+| `DATABASE_URL` | *(empty)* | PostgreSQL URL (`postgres://…`). When set, it replaces SQLite. `POSTGRES_URL` is also accepted. **Needed on Vercel** to keep history. |
+| `DATABASE_PATH` | `backend/database/court_data.db` (Vercel: `/tmp/court_data.db`) | SQLite file; parent dirs are created. Falls back to the temp directory if the location is read-only. |
+| `SECRET_KEY` | *(generated)* | Signs CAPTCHA session tokens (min. 32 chars). If unset, a random key is created and stored in the database. Set it on Vercel when there is no `DATABASE_URL`. |
+| `ALLOW_PUBLIC_ACCESS` | `false` | On Vercel, the app refuses to serve pages (503) unless `BASIC_AUTH_PASSWORD` is set or this is `true`. |
 | `BASIC_AUTH_PASSWORD` | *(empty)* | If set, the whole site except `/health` requires HTTP Basic auth. **Set this on any public deployment** (min. 12 characters). |
 | `BASIC_AUTH_USERNAME` | `admin` | Username for Basic auth. |
 | `TRUSTED_PROXIES` | `0` | Reverse proxies in front of the app (`1` on Render/Railway/Fly/nginx). Enables correct scheme/IP and HSTS. |
@@ -175,18 +180,17 @@ extra lines the court listed). Empty strings mean the court didn't list that fie
 
 ## Database
 
-SQLite, with three tables. They are created automatically on startup with
-`CREATE TABLE IF NOT EXISTS`, so databases from earlier versions are upgraded in place and
-no separate migration step is needed.
+SQLite by default, or PostgreSQL when `DATABASE_URL` is set (same tables and queries).
+Tables are created automatically on startup with `CREATE TABLE IF NOT EXISTS`, so new
+databases are set up and databases from earlier versions are upgraded in place. No
+separate migration step is needed.
 
 | Table | Purpose |
 | --- | --- |
 | `query_logs` | Every search attempt (success or failure, with the error) |
 | `cases` | Latest successful result per case type, number and year |
-| `portal_sessions` | Pending CAPTCHA sessions (court cookies and token); expire after `CAPTCHA_SESSION_TTL_SECONDS` |
-
-Pending sessions live in SQLite rather than process memory, so a CAPTCHA shown by one
-gunicorn worker can be answered on another.
+| `used_sessions` | Hashes of CAPTCHA tokens already used, so each can be used once; purged after expiry |
+| `app_meta` | The generated token-signing key when `SECRET_KEY` isn't set |
 
 ## Testing, linting & type-checking
 
@@ -206,10 +210,13 @@ The tests never contact the real court. `backend/tests/fake_court.py` is a small
 server that copies the portal's behaviour: session cookie, CSRF token, text CAPTCHA,
 `validateCaptcha` (including `419` for a bad token) and the DataTables JSON search. The
 API tests run the full chain against it: Flask → real `requests` client → fake court →
-SQLite.
+database. Database tests run on SQLite and on PostgreSQL: CI uses a Postgres service
+container, and locally they use `TEST_DATABASE_URL` or a throwaway server from the optional
+`pgserver` package (`pip install pgserver`), and are skipped otherwise.
 
 They cover:
-- correct and wrong CAPTCHAs, and expired or reused sessions
+- correct and wrong CAPTCHAs; expired, reused, tampered and cross-instance sessions
+- the Vercel entrypoint, the read-only-filesystem fallback, and the lock without a password
 - cases that aren't found, and the court being down or unreachable
 - saved results, deleting and clearing history, and stats
 - validation and config
@@ -234,6 +241,38 @@ which binds to `0.0.0.0:$PORT` (default `8000`). Wherever you deploy:
   safest; check that searches work from your chosen region.
 
 No build step, migrations or API keys are needed: tables are created on startup.
+
+### Vercel
+
+The repository deploys to Vercel as a single Python function: [`index.py`](index.py)
+exposes the Flask `app`, and [`vercel.json`](vercel.json) allows each request up to 60 s
+(a search makes up to three requests to the court). Flask serves the page and its static
+files, so they are covered by the password too. On Vercel the app trusts Vercel's proxy
+(`TRUSTED_PROXIES` defaults to `1`) and refuses to serve pages until a password is set.
+
+Vercel's filesystem is temporary and each function instance has its own, so **connect a
+PostgreSQL database** to keep history and saved results: in the Vercel project choose
+**Storage → Create Database → Neon** (free tier). Neon adds `DATABASE_URL` for you.
+Without one the app still works, but history lives in `/tmp` per instance and disappears;
+in that case also set `SECRET_KEY` so CAPTCHAs work across instances.
+
+With the CLI:
+
+```bash
+npx vercel link
+```
+
+```bash
+npx vercel env add BASIC_AUTH_PASSWORD production
+```
+
+```bash
+npx vercel --prod
+```
+
+Or in the dashboard: **Add New → Project**, import the GitHub repository, add
+`BASIC_AUTH_PASSWORD` under **Environment Variables**, deploy, then add the Neon database
+under **Storage** and redeploy.
 
 ### Render (blueprint included)
 
@@ -269,7 +308,7 @@ pip install -r backend/requirements.txt
 gunicorn --chdir backend --config backend/gunicorn.conf.py wsgi:app
 ```
 
-SQLite suits a single host. For several replicas, move `database.py` to a server database.
+SQLite suits a single host. For several replicas, set `DATABASE_URL` to a PostgreSQL database.
 
 ## Limitations
 
@@ -290,7 +329,7 @@ SQLite suits a single host. For several replicas, move `database.py` to a server
 ├── backend/
 │   ├── app.py               # Flask app factory, routes, error handling
 │   ├── portal.py            # Delhi High Court client and parsers
-│   ├── database.py          # SQLite: query log, saved cases, CAPTCHA sessions
+│   ├── database.py          # SQLite/PostgreSQL: query log, saved cases, used CAPTCHAs
 │   ├── validation.py        # Request validation
 │   ├── config.py            # Environment-driven configuration
 │   ├── wsgi.py              # gunicorn entry point
@@ -302,6 +341,7 @@ SQLite suits a single host. For several replicas, move `database.py` to a server
 │   ├── index.html
 │   └── static/{app.js,styles.css,theme.js}
 ├── .github/workflows/ci.yml
+├── index.py · vercel.json · .vercelignore · .python-version   # Vercel
 ├── Dockerfile · docker-compose.yml · .dockerignore · render.yaml
 ├── .env.example
 └── pyproject.toml
